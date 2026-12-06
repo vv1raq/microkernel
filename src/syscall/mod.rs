@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 pub mod abi;
+pub mod cap;
 pub mod fault;
 pub mod futex;
 pub mod proc;
@@ -24,6 +25,7 @@ pub mod shm;
 
 use crate::arch::aarch64::exceptions::{exception_dispatch, TrapFrame};
 use crate::cap::CapError;
+use crate::cap::Rights;
 use crate::mm::aspace::AspaceError;
 
 pub type SysResult<T> = Result<T, isize>;
@@ -96,6 +98,16 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_MMAP => mmap(a[0] as usize, a[1] as u32, a[2] as usize),
         abi::SYS_MUNMAP => munmap(a[0] as usize, a[1] as usize),
         abi::SYS_WRITE => write(a[0] as usize, a[1] as usize, a[2] as usize),
+        abi::SYS_ENDPOINT_CREATE => cap::endpoint_create(Rights::ALL).map(|h| h.0 as isize),
+        abi::SYS_ENDPOINT_CLOSE => cap::endpoint_close(a[0] as u32).map(|_| 0),
+        abi::SYS_SEND => cap::send(a[0] as u32, a[1], a[2], a[3]).map(|_| 0),
+        abi::SYS_RECV => cap::recv(a[0] as u32, a[1], a[2], a[3]).map(|n| n as isize),
+        abi::SYS_CALL => cap::call(a[0] as u32, a[1], a[2], a[3]).map(|n| n as isize),
+        abi::SYS_REPLY => cap::reply(a[0], a[1]).map(|_| 0),
+        abi::SYS_CAP_DUP => cap::cap_dup(a[0] as u32, a[1]).map(|h| h.0 as isize),
+        abi::SYS_CAP_MINT => cap::cap_mint(a[0] as u32, a[1], a[2]).map(|h| h.0 as isize),
+        abi::SYS_CAP_TRANSFER => cap::cap_transfer(a[0] as u32, a[1], a[2], a[3]).map(|_| 0),
+        abi::SYS_CAP_REVOKE => cap::cap_revoke(a[0] as u32).map(|_| 0),
         abi::SYS_FUTEX => futex::syscall(a[0] as usize, a[1], a[2], a[3]),
         abi::SYS_YIELD => {
             crate::sched::yield_now();

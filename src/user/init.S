@@ -108,6 +108,68 @@ __user_init_start:
     mov     x8, #67                 // SYS_SHM_CLOSE
     svc     #0
 
+    // ---- capability / IPC (этап 7) ----
+    mov     x0, #0x3ff              // Rights::ALL
+    mov     x8, #72                 // SYS_ENDPOINT_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x23, x0                 // endpoint
+
+    mov     x0, x23
+    mov     x1, #0x3ff
+    mov     x8, #78                 // SYS_CAP_DUP
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x24, x0                 // dup
+
+    mov     x0, x23
+    mov     x1, #0x3ff
+    mov     x2, #0x42                // badge
+    mov     x8, #79                 // SYS_CAP_MINT
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x25, x0                 // minted
+
+    mov     x0, x24
+    mov     x1, #0                  // wait = Poll
+    mov     x2, #0
+    mov     x3, #0
+    mov     x8, #75                 // SYS_RECV: отправителя нет → -EAGAIN
+    svc     #0
+    cmn     x0, #11
+    b.ne    fail
+
+    mov     x0, x25
+    mov     x8, #81                 // SYS_CAP_REVOKE
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    mov     x0, x24                 // отозванный handle → -EACCES
+    mov     x1, #0
+    mov     x2, #0
+    mov     x3, #0
+    mov     x8, #75
+    svc     #0
+    cmn     x0, #13
+    b.ne    fail
+
+    mov     x0, x25
+    mov     x8, #73                 // SYS_ENDPOINT_CLOSE
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    mov     x0, #1
+    adrp    x1, msg_cap
+    add     x1, x1, :lo12:msg_cap
+    mov     x2, #(msg_cap_end - msg_cap)
+    mov     x8, #70
+    svc     #0
+
     cbnz    x19, fault_test
 
     mov     x0, #0
@@ -144,6 +206,9 @@ msg_mmap_end:
 msg_shm:
     .ascii "user: shm + futex ok\n"
 msg_shm_end:
+msg_cap:
+    .ascii "user: endpoint + dup/mint/revoke ok\n"
+msg_cap_end:
 msg_fail:
     .ascii "user: FAILED\n"
 msg_fail_end:

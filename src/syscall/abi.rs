@@ -16,6 +16,28 @@ pub const SYS_SHM_MAP: u64 = 65;
 pub const SYS_SHM_UNMAP: u64 = 66;
 /// `shm_close(handle) -> 0`
 pub const SYS_SHM_CLOSE: u64 = 67;
+
+// ---- capability / IPC ----
+/// `endpoint_create(rights) -> handle`
+pub const SYS_ENDPOINT_CREATE: u64 = 72;
+/// `endpoint_close(handle) -> 0`
+pub const SYS_ENDPOINT_CLOSE: u64 = 73;
+/// `send(handle, words, buf_va, wait) -> 0` (`wait`: 0=Poll, 1=Forever, >=2=ticks)
+pub const SYS_SEND: u64 = 74;
+/// `recv(handle, wait, buf_va, buf_len) -> words` (0 при ошибке)
+pub const SYS_RECV: u64 = 75;
+/// `call(handle, words, buf_va, wait) -> reply_words` (0 при ошибке)
+pub const SYS_CALL: u64 = 76;
+/// `reply(words, buf_va) -> 0` (ответ на последний `call` текущего потока)
+pub const SYS_REPLY: u64 = 77;
+/// `cap_dup(handle, rights) -> handle`
+pub const SYS_CAP_DUP: u64 = 78;
+/// `cap_mint(handle, rights, badge) -> handle`
+pub const SYS_CAP_MINT: u64 = 79;
+/// `cap_transfer(handle, dst_tid, rights, mv) -> 0`
+pub const SYS_CAP_TRANSFER: u64 = 80;
+/// `cap_revoke(handle) -> 0`
+pub const SYS_CAP_REVOKE: u64 = 81;
 /// `mmap(len, prot, hint) -> va` (`hint = 0` — выбрать адрес)
 pub const SYS_MMAP: u64 = 68;
 /// `munmap(va, len) -> 0`

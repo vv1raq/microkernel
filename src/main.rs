@@ -22,7 +22,7 @@ use core::arch::asm;
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
     console::init_early();
-    kprintln!("{} (stage 6: EL0, demand paging, svc)", config::KERNEL_NAME);
+    kprintln!("{} (stage 7: EL0, IPC, capabilities)", config::KERNEL_NAME);
     kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
 
     let fdt = match unsafe { Fdt::from_ptr(dtb) } {

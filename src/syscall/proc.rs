@@ -10,7 +10,8 @@
 //! адреса, а затем ждёт уже без него.
 use super::{abi, errno_from_asp, errno_from_cap, SysResult};
 use crate::cap::cspace::{CSpace, Handle};
-use crate::cap::ops::{self, ShmMapping};
+use crate::cap::object::Message;
+use crate::cap::ops::{self, ShmMapping, Wait};
 use crate::cap::{CapError, Rights};
 use crate::config::{self, PAGE_SIZE};
 use crate::mm::aspace::{AddressSpace, AspaceError, PROT_READ, PROT_WRITE};
@@ -55,6 +56,53 @@ impl Process {
 
     pub fn close_shm(&mut self, h: Handle) -> SysResult<()> {
         self.cs.close(h).map_err(errno_from_cap)
+    }
+
+    // ---------- capability / IPC через процесс ----------
+
+    /// Создать endpoint capability в CSpace процесса.
+    pub fn create_endpoint(&mut self, rights: Rights) -> SysResult<Handle> {
+        ops::create_endpoint(&mut self.cs, rights).map_err(errno_from_cap)
+    }
+
+    /// Закрыть endpoint capability.
+    pub fn close_endpoint(&mut self, h: Handle) -> SysResult<()> {
+        self.cs.close(h).map_err(errno_from_cap)
+    }
+
+    /// Создать копию capability с нужными правами.
+    pub fn cap_dup(&mut self, h: Handle, rights: Rights) -> SysResult<Handle> {
+        self.cs.dup(h, rights).map_err(errno_from_cap)
+    }
+
+    /// Создать capability с чужим badge.
+    pub fn cap_mint(&mut self, h: Handle, rights: Rights, badge: u64) -> SysResult<Handle> {
+        self.cs.mint(h, rights, badge).map_err(errno_from_cap)
+    }
+
+    /// Отозвать все другие capability на объект.
+    pub fn cap_revoke(&mut self, h: Handle) -> SysResult<()> {
+        self.cs.revoke(h).map_err(errno_from_cap)
+    }
+
+    /// Отправить сообщение через endpoint (wait решает, блокировать ли).
+    pub fn send(&mut self, h: Handle, words: &[u64], wait: Wait) -> SysResult<()> {
+        crate::cap::ipc::send(&mut self.cs, h, words, wait).map_err(errno_from_cap)
+    }
+
+    /// Принять сообщение.
+    pub fn recv(&mut self, h: Handle, wait: Wait) -> SysResult<Message> {
+        crate::cap::ipc::recv(&mut self.cs, h, wait).map_err(errno_from_cap)
+    }
+
+    /// Запрос-ответ: отправить и ждать reply.
+    pub fn call(&mut self, h: Handle, words: &[u64], wait: Wait) -> SysResult<Message> {
+        crate::cap::ipc::call(&mut self.cs, h, words, wait).map_err(errno_from_cap)
+    }
+
+    /// Ответить на последный принятый `call`.
+    pub fn reply(&mut self, words: &[u64]) -> SysResult<()> {
+        crate::cap::ipc::reply(words).map_err(errno_from_cap)
     }
 
     /// Отобразить shm. `hint == 0` — автоматический поиск свободного VA.
@@ -236,6 +284,11 @@ impl Process {
     pub fn translate(&self, va: usize) -> Option<usize> {
         self.asp.translate(va).map(|(pa, _)| pa)
     }
+
+    /// CSpace процесса (для cross-process capability transfer).
+    fn cs_mut(&mut self) -> &mut CSpace {
+        &mut self.cs
+    }
 }
 
 impl Drop for Process {
@@ -295,6 +348,57 @@ pub fn with<R>(pid: u16, f: impl FnOnce(&mut Process) -> R) -> SysResult<R> {
             .and_then(|s| s.as_mut())
             .ok_or(abi::ESRCH)?;
         Ok(f(p))
+    })
+}
+
+/// То же, но для методов, возвращающих `SysResult` (обёртка над `with`:
+/// два уровня `Result` разворачиваем в один).
+pub fn with_sys<R>(pid: u16, f: impl FnOnce(&mut Process) -> SysResult<R>) -> SysResult<R> {
+    table(|t| {
+        let p = t
+            .procs
+            .get_mut(pid as usize)
+            .and_then(|s| s.as_mut())
+            .ok_or(abi::ESRCH)?;
+        f(p)
+    })
+}
+
+/// tid → pid текущей привязки потока.
+pub fn pid_of(tid: usize) -> Option<u16> {
+    if tid >= config::MAX_THREADS {
+        return None;
+    }
+    let pid = BIND[tid].load(Ordering::Acquire);
+    if pid == NO_PROC {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+/// Передать capability из CSpace процесса `src_pid` в CSpace процесса `dst_pid`.
+pub fn transfer_cap(
+    src_pid: u16,
+    dst_pid: u16,
+    h: Handle,
+    rights: Rights,
+    mv: bool,
+) -> SysResult<Handle> {
+    table(|t| -> SysResult<Handle> {
+        // SAFETY: доступ к двум слотам ProcTable через raw pointer — единственный
+        // способ разделить `&mut` по индексам массива для borrow checker'а.
+        // Индексы проверяются ниже, лок таблицы (SpinLock) уже удерживается.
+        let base: *mut [Option<Process>] = &mut t.procs;
+        let src: &mut Process = unsafe {
+            let slot: &mut Option<Process> = &mut (*base)[src_pid as usize];
+            slot.as_mut().ok_or(abi::ESRCH)?
+        };
+        let dst: &mut Process = unsafe {
+            let slot: &mut Option<Process> = &mut (*base)[dst_pid as usize];
+            slot.as_mut().ok_or(abi::ESRCH)?
+        };
+        src.cs_mut().transfer(h, dst.cs_mut(), rights, mv).map_err(errno_from_cap)
     })
 }
 
