@@ -68,7 +68,14 @@ pub fn init_from_fdt(fdt: Option<&Fdt>) {
         install(Kind::Pl011, base as usize, size as usize);
         return;
     }
-    for compat in ["qcom,geni-debug-uart", "qcom,geni-uart", "qcom,msm-geni-serial-hs"] {
+    // msm-geni-console — узел консоли на veux (0x4c8c000); serial-hs может
+    // быть включён для другого порта, поэтому он последний.
+    for compat in [
+        "qcom,msm-geni-console",
+        "qcom,geni-debug-uart",
+        "qcom,geni-uart",
+        "qcom,msm-geni-serial-hs",
+    ] {
         if let Some((base, size)) = find(fdt, compat) {
             install(Kind::Geni, base as usize, size as usize);
             return;
