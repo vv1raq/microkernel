@@ -17,7 +17,9 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 - `Makefile` with `build`, `run`, `run-el2`, and `clean` targets
 - Runs in QEMU, including EL2 (virtualization) mode
 - Physical memory manager and per-process page tables (4 KiB granule, W^X)
-- GICv3, generic timer, SMP bring-up and a priority scheduler with preemption
+- GICv3 driver adapted in-tree from [`google/arm-gic`](https://github.com/google/arm-gic)
+  (MIT OR Apache-2.0), with no external crates
+- Generic timer, SMP bring-up and a priority scheduler with preemption
 - Capabilities, endpoints/ports, synchronous IPC and shared memory objects
 - `svc` syscall ABI (`x8` = number, `x0..x5` = args, `-errno` in `x0`)
 - Shared memory (`shm_create/map/unmap/close`) and futex wait/wake keyed by

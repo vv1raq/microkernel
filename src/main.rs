@@ -55,18 +55,18 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // ---- этап 3: прерывания, таймер, планировщик, SMP ----
     sched::smp::init_boot_cpu(fdt.as_ref());
     let cpu = sched::smp::this_id();
-    let (gicd, gicr, gicr_size) = match fdt.as_ref().and_then(|f| f.gic_v3()) {
+    let (gicd, gicr) = match fdt.as_ref().and_then(|f| f.gic_v3()) {
         Some((d, ds, r, rs)) => {
             mm::mmu::map_device(d as usize, ds as usize).expect("map GICD");
             mm::mmu::map_device(r as usize, rs as usize).expect("map GICR");
-            (d as usize, r as usize, rs as usize)
+            (d as usize, r as usize)
         }
         None => panic!("GICv3 not found in DTB"),
     };
     if let Some(irq) = fdt.as_ref().and_then(|f| f.timer_irq()) {
         timer::set_irq(irq);
     }
-    gic::init_distributor(gicd, gicr, gicr_size);
+    gic::init_distributor(gicd, gicr, sched::smp::cpu_count());
     if !gic::init_cpu(cpu, sched::smp::cpu_mpidr(cpu)) {
         panic!("GIC redistributor for boot CPU not found");
     }
