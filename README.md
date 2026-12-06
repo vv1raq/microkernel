@@ -40,7 +40,7 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 ├── .cargo/              # Cargo configuration for the bare-metal target
 ├── src/                 # Kernel source code
 ├── docs/                # Platform bring-up notes (SM6375/veux)
-├── tools/               # Host-side helpers (boot image repacking)
+├── tools/               # Host-side helpers (AOSP mkbootimg, FDT dumper)
 ├── Cargo.toml           # Kernel manifest with release profile
 ├── Makefile             # Build, run, run-el2, clean targets
 ├── build.rs             # Build script wiring linker.ld and optional LOAD_BASE
