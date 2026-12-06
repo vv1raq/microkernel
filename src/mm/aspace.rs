@@ -122,9 +122,14 @@ impl AddressSpace {
                 return Err(AspaceError::NoMemory);
             }
         };
-        let k1 = mmu::kernel_l1() as *const u64;
-        for i in 0..config::KERNEL_L1_SLOTS {
-            unsafe { *(l1 as *mut u64).add(i) = read_volatile(k1.add(i)) };
+        // Копия общих записей ядра должна быть стабильной: map_device может
+        // менять kernel_l1 параллельно на другом CPU.
+        {
+            let _g = PT_LOCK.lock();
+            let k1 = mmu::kernel_l1() as *const u64;
+            for i in 0..config::KERNEL_L1_SLOTS {
+                unsafe { *(l1 as *mut u64).add(i) = read_volatile(k1.add(i)) };
+            }
         }
         unsafe { *(l0 as *mut u64) = l1 as u64 | PTE_TABLE };
         Ok(Self {
@@ -143,10 +148,14 @@ impl AddressSpace {
         self.l0
     }
 
+    /// Значение TTBR0 для этого адресного пространства (база + ASID).
+    pub fn ttbr0(&self) -> u64 {
+        self.l0 as u64 | ((self.asid as u64) << 48)
+    }
+
     /// Переключить TTBR0 на это адресное пространство.
     pub fn activate(&self) {
-        let v = self.l0 as u64 | ((self.asid as u64) << 48);
-        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) v, options(nostack)) };
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) self.ttbr0(), options(nostack)) };
     }
 
     fn overlaps(&self, s: usize, e: usize) -> bool {
@@ -291,7 +300,11 @@ impl AddressSpace {
         if (write && v.prot & PROT_WRITE == 0) || (exec && v.prot & PROT_EXEC == 0) || (!write && !exec && v.prot & PROT_READ == 0) {
             return Err(AspaceError::Permission);
         }
-        self.demand_map(far, v).map(|_| ())
+        self.demand_map(far, v)?;
+        // После установки PTE нужно выбросить возможную закэшированную
+        // «отрицательную» трансляцию для этого VA на всех CPU.
+        mmu::tlb_flush_va(far & !(PAGE_SIZE - 1), self.asid);
+        Ok(())
     }
 
     /// Гарантировать наличие страницы (для загрузки данных ядром).
@@ -304,6 +317,7 @@ impl AddressSpace {
             return Err(AspaceError::NotMapped);
         }
         self.demand_map(va, v)?;
+        mmu::tlb_flush_va(va & !(PAGE_SIZE - 1), self.asid);
         mmu::translate(self.l0, va).map(|x| x.0).ok_or(AspaceError::NotMapped)
     }
 
@@ -386,6 +400,9 @@ impl AddressSpace {
         }
         pmm::free_page(self.l1);
         pmm::free_page(self.l0);
+        // Записи TLB с этим ASID могли остаться на любом CPU; перед повторным
+        // использованием ASID их нужно выбросить.
+        mmu::tlb_flush_asid(self.asid);
         free_asid(self.asid);
         self.l0 = 0;
         self.l1 = 0;

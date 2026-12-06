@@ -30,3 +30,13 @@ pub fn write_str(s: &str) {
         p.putc(b);
     }
 }
+
+pub fn write_bytes(bytes: &[u8]) {
+    let p = Pl011::new(BASE.load(Ordering::Relaxed));
+    for &b in bytes {
+        if b == b'\n' {
+            p.putc(b'\r');
+        }
+        p.putc(b);
+    }
+}

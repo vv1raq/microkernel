@@ -12,6 +12,7 @@ mod panic;
 mod sched;
 mod sync;
 mod syscall;
+mod user;
 
 use crate::arch::aarch64::cpu;
 use crate::drivers::{gic, timer};
@@ -21,7 +22,7 @@ use core::arch::asm;
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
     console::init_early();
-    kprintln!("{} (stage 5: svc, shm, futex)", config::KERNEL_NAME);
+    kprintln!("{} (stage 6: EL0, demand paging, svc)", config::KERNEL_NAME);
     kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
 
     let fdt = match unsafe { Fdt::from_ptr(dtb) } {

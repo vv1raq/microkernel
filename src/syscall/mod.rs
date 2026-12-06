@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 pub mod abi;
+pub mod fault;
 pub mod futex;
 pub mod proc;
 pub mod selftest;
@@ -52,6 +53,39 @@ pub fn errno_from_asp(e: AspaceError) -> isize {
     }
 }
 
+/// `mmap(len, prot, hint) -> va`.
+fn mmap(len: usize, prot: u32, hint: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    proc::with(pid, |p| p.map_anon(hint, len, prot))?.map(|va| va as isize)
+}
+
+/// `munmap(va, len) -> 0`.
+fn munmap(va: usize, len: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    proc::with(pid, |p| p.unmap_range(va, len))??;
+    Ok(0)
+}
+
+/// `write(fd, buf, len) -> len`; fd 1/2 — консоль.
+fn write(fd: usize, va: usize, len: usize) -> SysResult<isize> {
+    if fd != 1 && fd != 2 {
+        return Err(abi::EBADF);
+    }
+    if len > 64 * 1024 {
+        return Err(abi::EINVAL);
+    }
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    let mut buf = [0u8; 256];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(buf.len());
+        proc::with(pid, |p| p.read_user(va + off, &mut buf[..n]))??;
+        crate::console::write_bytes(&buf[..n]);
+        off += n;
+    }
+    Ok(len as isize)
+}
+
 /// Диспетчеризация по номеру вызова. Возвращает значение для `x0`.
 pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
     let r: SysResult<isize> = match nr {
@@ -59,12 +93,15 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_SHM_MAP => shm::map(a[0] as u32, a[1] as usize, a[2] as u32).map(|va| va as isize),
         abi::SYS_SHM_UNMAP => shm::unmap(a[0] as usize).map(|_| 0),
         abi::SYS_SHM_CLOSE => shm::close(a[0] as u32).map(|_| 0),
+        abi::SYS_MMAP => mmap(a[0] as usize, a[1] as u32, a[2] as usize),
+        abi::SYS_MUNMAP => munmap(a[0] as usize, a[1] as usize),
+        abi::SYS_WRITE => write(a[0] as usize, a[1] as usize, a[2] as usize),
         abi::SYS_FUTEX => futex::syscall(a[0] as usize, a[1], a[2], a[3]),
         abi::SYS_YIELD => {
             crate::sched::yield_now();
             Ok(0)
         }
-        abi::SYS_EXIT => crate::sched::exit_current(),
+        abi::SYS_EXIT => crate::sched::exit_current(a[0] as i64),
         _ => Err(abi::ENOSYS),
     };
     r.unwrap_or_else(|e| -e)
@@ -79,8 +116,11 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
 pub extern "C" fn svc_dispatch(frame: &mut TrapFrame, vector: u64) {
     let ec = (frame.esr >> 26) & 0x3f;
     if ec != 0x15 {
-        // Не SVC: это настоящая синхронная ошибка (abort/BRK/...).
-        // Общий обработчик печатает диагностику и останавливает ядро.
+        // Не SVC: page fault пользователя можно обслужить (demand paging),
+        // всё остальное — настоящая синхронная ошибка ядра.
+        if fault::handle(frame, vector) {
+            return;
+        }
         exception_dispatch(vector, frame);
     }
     let nr = frame.x[8];

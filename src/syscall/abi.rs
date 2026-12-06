@@ -16,6 +16,12 @@ pub const SYS_SHM_MAP: u64 = 65;
 pub const SYS_SHM_UNMAP: u64 = 66;
 /// `shm_close(handle) -> 0`
 pub const SYS_SHM_CLOSE: u64 = 67;
+/// `mmap(len, prot, hint) -> va` (`hint = 0` — выбрать адрес)
+pub const SYS_MMAP: u64 = 68;
+/// `munmap(va, len) -> 0`
+pub const SYS_MUNMAP: u64 = 69;
+/// `write(fd, buf, len) -> len` (fd 1/2 — консоль)
+pub const SYS_WRITE: u64 = 70;
 
 // ---- futex ----
 /// `futex(uaddr, op, val, timeout_ticks) -> 0 | число разбуженных`

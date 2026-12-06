@@ -112,4 +112,9 @@ pub extern "C" fn ktest_main(_: usize) {
     if !crate::syscall::selftest::run() {
         kprintln!("stage 5 (svc/shm/futex) selftest FAILED");
     }
+
+    // этап 6: вход в EL0, demand paging, mmap/write/exit
+    if !crate::user::selftest::run() {
+        kprintln!("stage 6 (EL0) selftest FAILED");
+    }
 }

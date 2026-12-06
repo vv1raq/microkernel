@@ -1,10 +1,11 @@
-// Таблица векторов EL1. Вход: резервируем TrapFrame (288 байт) на стеке, сохраняем x0,x1,
-// кладём номер вектора в x0 и прыгаем в общий обработчик.
-// TrapFrame: x0..x30 (0..247), sp@248, elr@256, spsr@264, esr@272, far@280.
+// Таблица векторов EL1. Вход: резервируем TrapFrame (304 байта) на стеке,
+// сохраняем x0,x1, кладём номер вектора в x0 и прыгаем в общий обработчик.
+// TrapFrame: x0..x30 (0..247), sp@248, elr@256, spsr@264, esr@272, far@280,
+// sp_el0@288 (288..295 — резерв до 16-байтного выравнивания).
 
 .macro vector idx, handler
     .balign 0x80
-    sub     sp, sp, #288
+    sub     sp, sp, #304
     stp     x0, x1, [sp, #0]
     mov     x0, #\idx
     b       \handler
@@ -26,7 +27,7 @@
     stp     x26, x27, [sp, #208]
     stp     x28, x29, [sp, #224]
     str     x30, [sp, #240]
-    add     x2, sp, #288
+    add     x2, sp, #304
     mrs     x3, elr_el1
     mrs     x4, spsr_el1
     mrs     x5, esr_el1
@@ -34,12 +35,16 @@
     stp     x2, x3, [sp, #248]
     stp     x4, x5, [sp, #264]
     str     x6, [sp, #280]
+    mrs     x7, sp_el0
+    str     x7, [sp, #288]
 .endm
 
 .macro restore_regs
     ldp     x21, x22, [sp, #256]
     msr     elr_el1, x21
     msr     spsr_el1, x22
+    ldr     x23, [sp, #288]
+    msr     sp_el0, x23
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
     ldp     x4, x5, [sp, #32]
@@ -56,7 +61,7 @@
     ldp     x26, x27, [sp, #208]
     ldp     x28, x29, [sp, #224]
     ldr     x30, [sp, #240]
-    add     sp, sp, #288
+    add     sp, sp, #304
 .endm
 
 .section .text.vectors, "ax"
@@ -105,5 +110,14 @@ svc_common:
     mov     x1, x0              // номер вектора (0..15)
     mov     x0, sp
     bl      svc_dispatch
+    restore_regs
+    eret
+
+// Первый вход пользовательского потока: x0 = адрес готового TrapFrame,
+// SP уже указывает на стек ядра этого потока. После восстановления кадра
+// SP_EL1 поднимается к вершине стека, а eret уходит в EL0.
+.global user_enter
+user_enter:
+    mov     sp, x0
     restore_regs
     eret

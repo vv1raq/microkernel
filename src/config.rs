@@ -82,6 +82,10 @@ pub const USER_VA_BASE: usize = 0x1_0000_0000;
 pub const USER_VA_END: usize = 0x80_0000_0000;
 /// Начало области автоматических отображений shared memory (на границе 1 GiB).
 pub const USER_MMAP_BASE: usize = USER_VA_BASE + 0x4000_0000;
+/// Куда загрузчик копирует первый EL0-образ (4 GiB + 64 KiB).
+pub const USER_CODE_BASE: usize = USER_VA_BASE + 0x1_0000;
+/// Верх пользовательского стека первого процесса (8 GiB).
+pub const USER_STACK_TOP: usize = USER_VA_BASE + 0x1_0000_0000;
 /// Число слотов L1 ядра (по 1 GiB), общих для всех адресных пространств.
 pub const KERNEL_L1_SLOTS: usize = USER_VA_BASE >> 30;
 /// ASID 8 бит; ASID 0 зарезервирован за ядром.

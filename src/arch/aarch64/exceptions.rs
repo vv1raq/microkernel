@@ -11,11 +11,14 @@ global_asm!(include_str!("vectors.S"));
 #[repr(C)]
 pub struct TrapFrame {
     pub x: [u64; 31],
+    /// Стек ядра на момент входа (не пользовательский SP).
     pub sp: u64,
     pub elr: u64,
     pub spsr: u64,
     pub esr: u64,
     pub far: u64,
+    /// SP_EL0: пользовательский стек. Обязателен при переключении потоков.
+    pub sp_el0: u64,
 }
 
 extern "C" {

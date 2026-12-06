@@ -80,6 +80,17 @@ pub fn kernel_l1() -> usize {
     KERNEL_L1.load(Ordering::Acquire)
 }
 
+/// TTBR0 ядра (ASID 0) — используется, когда поток не привязан к процессу.
+pub fn kernel_ttbr0() -> u64 {
+    kernel_l0() as u64
+}
+
+/// Переключить TTBR0 и выполнить isb. Код/стек ядра identity-отображены
+/// в любом адресном пространстве, поэтому менять TTBR0 можно на ходу.
+pub fn activate_ttbr0(value: u64) {
+    unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) };
+}
+
 fn kernel_attrs_for(pa: usize) -> u64 {
     unsafe {
         let (ts, te) = (sym(addr_of!(__text_start)), sym(addr_of!(__text_end)));

@@ -22,6 +22,16 @@ pub fn _print(args: fmt::Arguments) {
     let _ = Sink.write_fmt(args);
 }
 
+/// Вывод байтов из syscall/драйверов под локом и с замаскированными IRQ.
+pub fn write_bytes(bytes: &[u8]) {
+    let d = crate::sync::irq::irq_save();
+    {
+        let _g = LOCK.lock();
+        uart::write_bytes(bytes);
+    }
+    crate::sync::irq::irq_restore(d);
+}
+
 /// Без лока: для обработчиков исключений и паники.
 pub fn emergency_write(s: &str) {
     uart::write_str(s);

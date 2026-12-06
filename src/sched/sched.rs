@@ -5,10 +5,12 @@
 #![allow(dead_code)]
 use super::context::{cpu_switch, Context};
 use super::smp::{self, NO_THREAD};
+use crate::arch::aarch64::exceptions::TrapFrame;
 use crate::config::{self, PAGE_SIZE};
-use crate::mm::pmm;
+use crate::mm::{mmu, pmm};
 use crate::sync::irq::{irq_restore, irq_save};
 use core::cell::UnsafeCell;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub type Tid = usize;
@@ -41,6 +43,10 @@ pub struct Thread {
     wake_tick: u64,
     wake_pending: bool,
     idle: bool,
+    /// TTBR0, который нужно поставить при переключении на поток (0 — ядро).
+    ttbr0: u64,
+    /// Код возврата для join(); осмыслен в состоянии Zombie.
+    exit_code: i64,
     pub name: [u8; 16],
 }
 
@@ -59,8 +65,15 @@ const THREAD_INIT: Thread = Thread {
     wake_tick: 0,
     wake_pending: false,
     idle: false,
+    ttbr0: 0,
+    exit_code: 0,
     name: [0; 16],
 };
+
+/// Вход в EL0 из подготовленного TrapFrame (asm в vectors.S).
+extern "C" {
+    fn user_enter();
+}
 
 struct Sched {
     threads: [Thread; config::MAX_THREADS],
@@ -190,6 +203,99 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize, prio: u8) -> O
     }
 }
 
+/// Создать поток, который стартует в EL0 по адресу `entry`.
+///
+/// Поток сначала НЕ ставится в очередь: вызывающий должен привязать его к
+/// процессу (`proc::bind`) и затем вызвать `start`, иначе планировщик может
+/// запустить его до привязки TTBR0/CSpace. На стеке ядра готовится TrapFrame:
+/// ERET восстановит его и уйдёт в EL0 с `user_sp`.
+pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr0: u64) -> Option<Tid> {
+    if prio as usize >= PRIO || user_sp & 0xf != 0 {
+        return None;
+    }
+    let pages = config::KERNEL_STACK_SIZE / PAGE_SIZE;
+    let stack = pmm::alloc_contiguous(pages, 1)?;
+    // Кадр кладём с 16-байтным выравниванием; restore_regs ожидает 304 байта.
+    let frame_addr = (stack + config::KERNEL_STACK_SIZE - size_of::<TrapFrame>()) & !0xf;
+    let frame = frame_addr as *mut TrapFrame;
+    unsafe {
+        core::ptr::write_bytes(frame as *mut u8, 0, size_of::<TrapFrame>());
+        (*frame).x[0] = arg;
+        (*frame).sp_el0 = user_sp as u64;
+        (*frame).elr = entry as u64;
+        // EL0t, DAIF замаскированы.
+        (*frame).spsr = 0x3c0;
+    }
+
+    let d = smp::lock_irq();
+    let s = sc();
+    let slot = (config::MAX_CPUS..config::MAX_THREADS).find(|&i| s.threads[i].state == State::Free);
+    match slot {
+        None => {
+            smp::unlock_irq(d);
+            pmm::free_contiguous(stack, pages);
+            None
+        }
+        Some(i) => {
+            let t = &mut s.threads[i];
+            *t = THREAD_INIT;
+            t.prio = prio;
+            t.base_prio = prio;
+            t.quantum = config::SCHED_QUANTUM_TICKS;
+            t.stack = stack;
+            t.stack_pages = pages;
+            t.ttbr0 = ttbr0;
+            t.ctx = Context::new(user_enter as usize, frame_addr, frame_addr);
+            set_name(t, "user");
+            // Ready, но не в очереди — до `start` после привязки к процессу.
+            t.state = State::Ready;
+            smp::unlock_irq(d);
+            Some(i)
+        }
+    }
+}
+
+/// Поставить созданный `create_user_thread` поток в очередь.
+pub fn start(tid: Tid) {
+    let d = smp::lock_irq();
+    let s = sc();
+    if tid < config::MAX_THREADS
+        && s.threads[tid].state == State::Ready
+        && !s.threads[tid].queued
+    {
+        enqueue(s, tid);
+    }
+    smp::unlock_irq(d);
+    smp::kick_others();
+}
+
+/// Отменить поток, который ещё не был запущен (ошибка привязки к процессу).
+pub fn cancel_unstarted(tid: Tid) {
+    if tid >= config::MAX_THREADS {
+        return;
+    }
+    let d = smp::lock_irq();
+    let s = sc();
+    let t = &mut s.threads[tid];
+    if t.state == State::Ready && !t.queued {
+        if t.stack != 0 {
+            pmm::free_contiguous(t.stack, t.stack_pages);
+        }
+        *t = THREAD_INIT;
+    }
+    smp::unlock_irq(d);
+}
+
+/// TTBR0, сохранённый за потоком (0 — ядро).
+pub fn set_thread_ttbr0(tid: Tid, value: u64) {
+    if tid >= config::MAX_THREADS {
+        return;
+    }
+    let d = smp::lock_irq();
+    sc().threads[tid].ttbr0 = value;
+    smp::unlock_irq(d);
+}
+
 // ---------- переключение ----------
 
 /// Выбрать следующий поток и переключиться. Вызывается с SCHED_LOCK и
@@ -223,6 +329,11 @@ fn switch_locked(after: State) {
     s.threads[next].quantum = config::SCHED_QUANTUM_TICKS;
     cpu.current = next;
     cpu.prev = prev;
+    // Адресное пространство следующего потока. Ядро (identity) и стеки
+    // присутствуют в любой таблице процесса, поэтому переключать TTBR0
+    // можно прямо здесь, до сохранения стека предыдущего потока.
+    let ttbr = s.threads[next].ttbr0;
+    mmu::activate_ttbr0(if ttbr != 0 { ttbr } else { mmu::kernel_ttbr0() });
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     let pc = &mut s.threads[prev].ctx as *mut Context;
     let nc = &s.threads[next].ctx as *const Context;
@@ -269,19 +380,21 @@ pub extern "C" fn sched_finish_switch() {
 }
 
 #[no_mangle]
-pub extern "C" fn sched_thread_exit() -> ! {
+pub extern "C" fn sched_thread_exit(code: i64) -> ! {
     // оборвать IPC-обмены и привязку к процессу до захвата лока планировщика
     crate::cap::ipc::thread_exit(current());
     crate::syscall::proc::on_thread_exit(current());
     let _d = smp::lock_irq();
+    let cur = smp::this().current;
+    sc().threads[cur].exit_code = code;
     switch_locked(State::Zombie);
     loop {
         core::hint::spin_loop();
     }
 }
 
-pub fn exit_current() -> ! {
-    sched_thread_exit()
+pub fn exit_current(code: i64) -> ! {
+    sched_thread_exit(code)
 }
 
 /// Добровольно уступить процессор.
@@ -472,6 +585,34 @@ pub fn thread_prio(tid: Tid) -> u8 {
     let p = if tid < config::MAX_THREADS { sc().threads[tid].prio } else { 0 };
     smp::unlock_irq(d);
     p
+}
+
+/// Код возврата зомби-потока.
+pub fn exit_code(tid: Tid) -> Option<i64> {
+    let d = smp::lock_irq();
+    let r = if tid < config::MAX_THREADS && sc().threads[tid].state == State::Zombie {
+        Some(sc().threads[tid].exit_code)
+    } else {
+        None
+    };
+    smp::unlock_irq(d);
+    r
+}
+
+/// Дождаться завершения потока, опрашивая состояние раз в тик.
+pub fn join(tid: Tid, max_ticks: u64) -> Option<i64> {
+    let end = ticks().saturating_add(max_ticks);
+    loop {
+        match thread_state(tid) {
+            State::Zombie => return exit_code(tid),
+            State::Free => return None,
+            _ => {}
+        }
+        if ticks() >= end {
+            return None;
+        }
+        sleep_ticks(1);
+    }
 }
 
 /// Освободить слот зомби-потока.

@@ -28,6 +28,7 @@ thread_start:
     msr     daifclr, #2
     mov     x0, x20
     blr     x19
+    mov     x0, #0
     bl      sched_thread_exit
 1:  wfe
     b       1b

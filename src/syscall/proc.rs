@@ -14,6 +14,7 @@ use crate::cap::ops::{self, ShmMapping};
 use crate::cap::{CapError, Rights};
 use crate::config::{self, PAGE_SIZE};
 use crate::mm::aspace::{AddressSpace, AspaceError, PROT_READ, PROT_WRITE};
+use crate::mm::mmu;
 use crate::mm::range::align_up;
 use crate::sched;
 use crate::sync::irq::{irq_restore, irq_save};
@@ -94,9 +95,14 @@ impl Process {
                         return Err(abi::ENOMEM);
                     };
                     self.maps[slot] = Some(mapping);
-                    let end = align_up(va + len, PAGE_SIZE);
-                    if end > self.next_va {
-                        self.next_va = end;
+                    // Курсор автоматических отображений двигаем только при
+                    // автоматическом выборе: явный hint не должен уводить его
+                    // к стеку/другим фиксированным областям.
+                    if auto {
+                        let end = align_up(va + len, PAGE_SIZE);
+                        if end > self.next_va {
+                            self.next_va = end;
+                        }
                     }
                     return Ok(va);
                 }
@@ -119,6 +125,85 @@ impl Process {
             .ok_or(abi::EINVAL)?;
         let mapping = self.maps[i].take().ok_or(abi::EINVAL)?;
         ops::shm_unmap(&mut self.asp, mapping).map_err(errno_from_cap)
+    }
+
+    /// Анонимная память: страницы создаются по первому обращению.
+    /// `hint == 0` — автоматический выбор VA.
+    pub fn map_anon(&mut self, hint: usize, len: usize, prot: u32) -> SysResult<usize> {
+        if len == 0 {
+            return Err(abi::EINVAL);
+        }
+        let len = len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or(abi::EINVAL)?;
+        let auto = hint == 0;
+        let mut va = if auto {
+            align_up(self.next_va, PAGE_SIZE)
+        } else {
+            if hint & (PAGE_SIZE - 1) != 0 {
+                return Err(abi::EINVAL);
+            }
+            hint
+        };
+        for _ in 0..=config::MAX_MAPPINGS_PER_PROC {
+            if va
+                .checked_add(len)
+                .map_or(true, |end| end > config::USER_VA_END)
+            {
+                return Err(abi::ENOMEM);
+            }
+            match self.asp.map_anon(va, len, prot) {
+                Ok(()) => {
+                    if auto {
+                        let end = va + len;
+                        if end > self.next_va {
+                            self.next_va = end;
+                        }
+                    }
+                    return Ok(va);
+                }
+                Err(AspaceError::Overlap) if auto => va = align_up(va + len, PAGE_SIZE),
+                Err(e) => return Err(errno_from_asp(e)),
+            }
+        }
+        Err(abi::ENOMEM)
+    }
+
+    /// Снять анонимный диапазон (или shm-отображение, если `va` — его начало).
+    pub fn unmap_range(&mut self, va: usize, len: usize) -> SysResult<()> {
+        if len == 0 {
+            return Err(abi::EINVAL);
+        }
+        if self.maps.iter().any(|m| matches!(m, Some(x) if x.va == va)) {
+            return self.unmap_shm(va);
+        }
+        let len = len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or(abi::EINVAL)?;
+        self.asp.unmap(va, len).map_err(errno_from_asp)
+    }
+
+    /// Обработать page fault пользователя (demand paging).
+    pub fn handle_user_fault(&mut self, far: usize, write: bool, exec: bool) -> SysResult<()> {
+        self.asp.handle_fault(far, write, exec).map_err(errno_from_asp)
+    }
+
+    pub fn write_user(&mut self, va: usize, data: &[u8]) -> SysResult<()> {
+        self.asp.write_user(va, data).map_err(errno_from_asp)
+    }
+
+    pub fn read_user(&mut self, va: usize, out: &mut [u8]) -> SysResult<()> {
+        self.asp.read_user(va, out).map_err(errno_from_asp)
+    }
+
+    pub fn sync_exec(&mut self, va: usize, len: usize) {
+        self.asp.sync_exec(va, len)
+    }
+
+    pub fn ttbr0(&self) -> u64 {
+        self.asp.ttbr0()
     }
 
     /// Виртуальный адрес -> физический для 4-байтного слова.
@@ -228,14 +313,19 @@ pub fn destroy(pid: u16) -> SysResult<()> {
 }
 
 /// Привязать поток к процессу. Повторная привязка к тому же pid идемпотентна.
+/// Заодно потоку запоминается TTBR0 процесса: планировщик активирует его при
+/// переключении на этот поток.
 pub fn bind(tid: usize, pid: u16) -> SysResult<()> {
     if tid >= config::MAX_THREADS || pid as usize >= config::MAX_PROCESSES {
         return Err(abi::EINVAL);
     }
-    table(|t| {
+    let value = table(|t| -> SysResult<u64> {
         let old = BIND[tid].load(Ordering::Relaxed);
         if old == pid {
-            return Ok(());
+            return Ok(t.procs[pid as usize]
+                .as_ref()
+                .ok_or(abi::ESRCH)?
+                .ttbr0());
         }
         if t.procs.get(pid as usize).and_then(|s| s.as_ref()).is_none() {
             return Err(abi::ESRCH);
@@ -248,28 +338,41 @@ pub fn bind(tid: usize, pid: u16) -> SysResult<()> {
         let p = t.procs[pid as usize].as_mut().ok_or(abi::ESRCH)?;
         p.refs += 1;
         BIND[tid].store(pid, Ordering::Release);
-        Ok(())
-    })
+        Ok(p.ttbr0())
+    })?;
+    sched::set_thread_ttbr0(tid, value);
+    Ok(())
 }
 
 pub fn bind_current(pid: u16) -> SysResult<()> {
     bind(sched::current(), pid)
 }
 
-/// Отвязать поток от процесса.
-pub fn unbind(tid: usize) -> SysResult<()> {
+/// Отвязать поток от процесса; для текущего потока сразу вернуть TTBR0 ядра,
+/// чтобы адресное пространство можно было безопасно уничтожить.
+fn detach(tid: usize) -> SysResult<Option<u16>> {
     if tid >= config::MAX_THREADS {
         return Err(abi::EINVAL);
     }
-    table(|t| {
-        let old = BIND[tid].swap(NO_PROC, Ordering::AcqRel);
-        if old != NO_PROC {
-            if let Some(p) = t.procs.get_mut(old as usize).and_then(|s| s.as_mut()) {
+    let old = table(|t| {
+        let prev_pid = BIND[tid].swap(NO_PROC, Ordering::AcqRel);
+        if prev_pid != NO_PROC {
+            if let Some(p) = t.procs.get_mut(prev_pid as usize).and_then(|s| s.as_mut()) {
                 p.refs = p.refs.saturating_sub(1);
             }
         }
-        Ok(())
-    })
+        prev_pid
+    });
+    sched::set_thread_ttbr0(tid, 0);
+    if tid == sched::current() {
+        mmu::activate_ttbr0(mmu::kernel_ttbr0());
+    }
+    Ok(if old == NO_PROC { None } else { Some(old) })
+}
+
+/// Отвязать поток от процесса (без автоматического уничтожения процесса).
+pub fn unbind(tid: usize) -> SysResult<()> {
+    detach(tid).map(|_| ())
 }
 
 pub fn unbind_current() -> SysResult<()> {
@@ -290,9 +393,28 @@ pub fn current() -> Option<u16> {
     }
 }
 
-/// Вызывается из `sched_thread_exit`, чтобы не оставить «висящую» привязку.
+/// Уничтожить процесс, если на него больше не привязан ни один поток.
+fn destroy_if_idle(pid: u16) {
+    let p = table(|t| -> Option<Process> {
+        let slot = t.procs.get_mut(pid as usize)?;
+        if slot.as_ref()?.refs == 0 {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    // Drop (снятие отображений, CSpace, таблицы страниц) — вне лока.
+    if let Some(p) = p {
+        drop(p);
+    }
+}
+
+/// Вызывается из `sched_thread_exit`: снять привязку и, если это был последний
+/// поток процесса, уничтожить процесс (его адресное пространство уже не активно).
 pub fn on_thread_exit(tid: usize) {
-    let _ = unbind(tid);
+    if let Ok(Some(pid)) = detach(tid) {
+        destroy_if_idle(pid);
+    }
 }
 
 /// Перевод 4-байтного слова для futex. Если поток не привязан к процессу,

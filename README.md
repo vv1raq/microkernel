@@ -16,6 +16,16 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 - Pinned Rust toolchain (`rust-toolchain.toml`)
 - `Makefile` with `build`, `run`, `run-el2`, and `clean` targets
 - Runs in QEMU, including EL2 (virtualization) mode
+- Physical memory manager and per-process page tables (4 KiB granule, W^X)
+- GICv3, generic timer, SMP bring-up and a priority scheduler with preemption
+- Capabilities, endpoints/ports, synchronous IPC and shared memory objects
+- `svc` syscall ABI (`x8` = number, `x0..x5` = args, `-errno` in `x0`)
+- Shared memory (`shm_create/map/unmap/close`) and futex wait/wake keyed by
+  physical address, so one region works across address spaces
+- EL0 user processes with demand paging, user page-fault handling, `mmap`,
+  `munmap`, `write` and process teardown on exit/fault
+- Built-in self-tests for memory, SMP scheduling, capabilities, IPC, syscalls
+  and EL0, run automatically at boot in QEMU
 
 ## Project structure
 
@@ -48,8 +58,16 @@ make clean      # clean build artifacts
 
 ## Status
 
-Early stage of development. This is not a complete OS and is built for educational purposes. Expect breaking changes.
+Early stage of development. The kernel boots, runs its self-tests and can
+execute a small EL0 program. This is not a complete OS and is built for
+educational purposes. Expect breaking changes.
+
+Implemented so far: MMU/PMM, timers and interrupts, SMP scheduler, capabilities
+and IPC, `svc` syscalls, shared memory, futex and EL0 demand paging.
+
+Next: IPC and capability syscalls for user space, more memory/time syscalls,
+user-space drivers, and a filesystem.
 
 ## License
 
-No license specified yet.
+See [LICENSE](LICENSE).
