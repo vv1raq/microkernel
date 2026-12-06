@@ -18,13 +18,42 @@ use std::env;
 use std::fs;
 
 fn main() {
-    let path = env::args().nth(1).expect("usage: fdtdump <dtb>");
+    let args: Vec<String> = env::args().collect();
+    let md = args.iter().any(|a| a == "--md");
+    let path = args.iter().skip(1).find(|a| !a.starts_with("--")).expect("usage: fdtdump <dtb> [--md]");
     let data = fs::read(&path).expect("read dtb");
     let mut words = vec![0u64; data.len().div_ceil(8)];
     unsafe {
         std::ptr::copy_nonoverlapping(data.as_ptr(), words.as_mut_ptr() as *mut u8, data.len());
     }
     let f = unsafe { Fdt::from_ptr(words.as_ptr() as usize) }.expect("bad dtb");
+
+    if md {
+        // Полная таблица всех узлов с reg: | node | compatible | status | base | size |
+        let mut stack = [""; 16];
+        let mut rows = 0usize;
+        f.walk(|node| {
+            stack[node.depth] = node.name;
+            let path: Vec<&str> = stack[..=node.depth].to_vec();
+            let path = path.join("/");
+            let compat = node
+                .prop("compatible")
+                .and_then(|b| b.split(|&c| c == 0).next())
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("");
+            let status = node.prop_str("status").unwrap_or("okay");
+            let mut i = 0;
+            while let Some((base, size)) = node.reg(i) {
+                println!("| `{}` | `{}` | {} | `{:#x}` | `{:#x}` |", path, compat, status, base, size);
+                rows += 1;
+                i += 1;
+            }
+            true
+        });
+        eprintln!("rows: {}", rows);
+        return;
+    }
+
     println!("DTB: {} bytes", f.total_size());
 
     let mut regs = [Region::default(); 96];
