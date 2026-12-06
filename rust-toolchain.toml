@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.90.0"
+targets = ["aarch64-unknown-none-softfloat"]
+components = ["llvm-tools", "rustfmt", "clippy"]
+profile = "minimal"
