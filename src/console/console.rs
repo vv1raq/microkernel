@@ -13,10 +13,6 @@ impl Write for Sink {
     }
 }
 
-pub fn init_early() {
-    uart::init_early();
-}
-
 pub fn _print(args: fmt::Arguments) {
     let _g = LOCK.lock();
     let _ = Sink.write_fmt(args);

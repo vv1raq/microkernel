@@ -21,20 +21,20 @@ use core::arch::asm;
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
-    console::init_early();
+    // DTB разбирается до консоли: на реальном железе адрес UART известен
+    // только из него, а запись по адресу QEMU-шного PL011 недопустима.
+    let fdt = match unsafe { Fdt::from_ptr(dtb) } {
+        Ok(fdt) => Some(fdt),
+        Err(_) => None,
+    };
+    console::uart::init_from_fdt(fdt.as_ref());
+
     kprintln!("{} (stage 7: EL0, IPC, capabilities)", config::KERNEL_NAME);
     kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
-
-    let fdt = match unsafe { Fdt::from_ptr(dtb) } {
-        Ok(fdt) => {
-            report_fdt(&fdt);
-            Some(fdt)
-        }
-        Err(e) => {
-            kprintln!("FDT: unavailable ({:?}), using defaults", e);
-            None
-        }
-    };
+    match fdt.as_ref() {
+        Some(fdt) => report_fdt(fdt),
+        None => kprintln!("FDT: unavailable, using defaults"),
+    }
 
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
@@ -102,9 +102,10 @@ fn report_fdt(fdt: &Fdt) {
             if r.no_map { " no-map" } else { "" }
         );
     }
-    if let Some((base, _)) = fdt.find_compatible("arm,pl011") {
-        console::uart::set_base(base as usize);
-        kprintln!("  UART PL011 at {:#x}", base);
+    if console::uart::present() {
+        kprintln!("  UART {} at {:#x}", console::uart::name(), console::uart::base());
+    } else {
+        kprintln!("  UART: none enabled in DTB");
     }
     if let Some((s, e)) = fdt.initrd() {
         kprintln!("  initrd [{:#x}, {:#x})", s, e);

@@ -1,42 +1,144 @@
-//! UART-приёмник консоли: хранит базу PL011, конвертирует \n в \r\n.
+//! Консольный UART: PL011 (QEMU virt) или Qualcomm GENI (SM6375).
+//!
+//! Адрес и тип UART известны только из DTB, поэтому до его разбора консоль
+//! молчит: писать «наугад» по адресу QEMU-шного PL011 на реальном устройстве
+//! недопустимо. `init_from_fdt` выбирает включённый узел по compatible.
 use crate::config;
-use crate::drivers::uart::Pl011;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::drivers::uart::{Geni, Pl011};
+use crate::fdt::Fdt;
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-static BASE: AtomicUsize = AtomicUsize::new(config::QEMU_UART_BASE);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Kind {
+    None = 0,
+    Pl011 = 1,
+    Geni = 2,
+}
 
-pub fn init_early() {
-    Pl011::new(BASE.load(Ordering::Relaxed)).init(0, 0);
+static KIND: AtomicU8 = AtomicU8::new(Kind::None as u8);
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static SIZE: AtomicUsize = AtomicUsize::new(0);
+
+fn kind() -> Kind {
+    match KIND.load(Ordering::Acquire) {
+        1 => Kind::Pl011,
+        2 => Kind::Geni,
+        _ => Kind::None,
+    }
+}
+
+fn install(k: Kind, base: usize, size: usize) {
+    BASE.store(base, Ordering::Relaxed);
+    SIZE.store(size, Ordering::Relaxed);
+    KIND.store(k as u8, Ordering::Release);
+    match k {
+        Kind::Pl011 => Pl011::new(base).init(0, 0),
+        Kind::Geni => Geni::new(base).init(),
+        Kind::None => {}
+    }
+}
+
+/// Первый включённый (status не "disabled") узел с заданным compatible.
+fn find(fdt: &Fdt, compat: &str) -> Option<(u64, u64)> {
+    let mut r = None;
+    fdt.walk(|n| {
+        if n.has_compatible(compat) {
+            let enabled = match n.prop_str("status") {
+                Some(s) => s == "okay" || s == "ok",
+                None => true,
+            };
+            if enabled {
+                r = n.reg(0);
+                return false;
+            }
+        }
+        true
+    });
+    r
+}
+
+/// Выбрать консоль из DTB. Без DTB сохраняется совместимость с QEMU virt.
+pub fn init_from_fdt(fdt: Option<&Fdt>) {
+    let Some(fdt) = fdt else {
+        install(Kind::Pl011, config::QEMU_UART_BASE, 0x1000);
+        return;
+    };
+    if let Some((base, size)) = find(fdt, "arm,pl011") {
+        install(Kind::Pl011, base as usize, size as usize);
+        return;
+    }
+    for compat in ["qcom,geni-debug-uart", "qcom,geni-uart", "qcom,msm-geni-serial-hs"] {
+        if let Some((base, size)) = find(fdt, compat) {
+            install(Kind::Geni, base as usize, size as usize);
+            return;
+        }
+    }
+    // DTB есть, но UART в нём не включён: молчим (нужно включить узел в DTB).
+    install(Kind::None, 0, 0);
+}
+
+pub fn present() -> bool {
+    kind() != Kind::None
 }
 
 pub fn base() -> usize {
     BASE.load(Ordering::Relaxed)
 }
 
-/// Переключиться на UART из DTB (если адрес отличается от текущего).
-pub fn set_base(base: usize) {
-    if base != BASE.load(Ordering::Relaxed) {
-        BASE.store(base, Ordering::Relaxed);
-        Pl011::new(base).init(0, 0);
+pub fn size() -> usize {
+    SIZE.load(Ordering::Relaxed)
+}
+
+pub fn name() -> &'static str {
+    match kind() {
+        Kind::Pl011 => "PL011",
+        Kind::Geni => "GENI",
+        Kind::None => "none",
+    }
+}
+
+fn geni_write(g: &Geni, bytes: &[u8]) {
+    // \n → \r\n с буфером на стеке (аллокаций в ядре нет).
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    for &b in bytes {
+        if b == b'\n' {
+            if n == buf.len() {
+                g.write_bytes(&buf[..n]);
+                n = 0;
+            }
+            buf[n] = b'\r';
+            n += 1;
+        }
+        if n == buf.len() {
+            g.write_bytes(&buf[..n]);
+            n = 0;
+        }
+        buf[n] = b;
+        n += 1;
+    }
+    if n > 0 {
+        g.write_bytes(&buf[..n]);
     }
 }
 
 pub fn write_str(s: &str) {
-    let p = Pl011::new(BASE.load(Ordering::Relaxed));
-    for b in s.bytes() {
-        if b == b'\n' {
-            p.putc(b'\r');
-        }
-        p.putc(b);
-    }
+    write_bytes(s.as_bytes());
 }
 
 pub fn write_bytes(bytes: &[u8]) {
-    let p = Pl011::new(BASE.load(Ordering::Relaxed));
-    for &b in bytes {
-        if b == b'\n' {
-            p.putc(b'\r');
+    match kind() {
+        Kind::None => {}
+        Kind::Pl011 => {
+            let p = Pl011::new(base());
+            for &b in bytes {
+                if b == b'\n' {
+                    p.putc(b'\r');
+                }
+                p.putc(b);
+            }
         }
-        p.putc(b);
+        Kind::Geni => geni_write(&Geni::new(base()), bytes),
     }
 }

@@ -25,9 +25,10 @@ pub const FDT_MAX_SIZE: usize = 2 * 1024 * 1024;
 /// Максимальная глубина вложенности узлов.
 pub const FDT_MAX_DEPTH: usize = 16;
 /// Максимум регионов памяти / зарезервированных диапазонов из DTB.
-pub const FDT_MAX_REGIONS: usize = 16;
+/// Qualcomm DTB (SM6375) описывает десятки reserved-memory узлов.
+pub const FDT_MAX_REGIONS: usize = 96;
 /// Максимум зарезервированных диапазонов в PMM (этап 2).
-pub const PMM_MAX_RESERVED: usize = 32;
+pub const PMM_MAX_RESERVED: usize = 96;
 
 // ---- Диагностика ----
 pub const BACKTRACE_MAX_DEPTH: usize = 24;
@@ -71,14 +72,16 @@ pub const FS_MAX_PATH_LEN: usize = 1024;
 pub const PAGE_SIZE: usize = 4096;
 pub const BLOCK_2M: usize = 2 * 1024 * 1024;
 /// Максимум непрерывных диапазонов свободной памяти в PMM.
-pub const PMM_MAX_RANGES: usize = 32;
+pub const PMM_MAX_RANGES: usize = 96;
 /// Резерв, если DTB недоступен (QEMU virt, 512 MiB).
 pub const DEFAULT_RAM_BASE: usize = 0x4000_0000;
 pub const DEFAULT_RAM_SIZE: usize = 512 * 1024 * 1024;
 /// Окно пользователя: [USER_VA_BASE, USER_VA_END). Должно лежать в первом
 /// 512-GiB слоте L0 и начинаться на границе 1 GiB. Вся физическая память и MMIO
-/// ядра (identity) обязаны быть ниже USER_VA_BASE.
-pub const USER_VA_BASE: usize = 0x1_0000_0000;
+/// ядра (identity) обязаны быть ниже USER_VA_BASE. 64 GiB выбраны с запасом под
+/// реальные устройства: на SM6375 RAM начинается с 0x8000_0000 и занимает
+/// 6–8 GiB, т.е. выходит за 4 GiB.
+pub const USER_VA_BASE: usize = 0x10_0000_0000;
 pub const USER_VA_END: usize = 0x80_0000_0000;
 /// Начало области автоматических отображений shared memory (на границе 1 GiB).
 pub const USER_MMAP_BASE: usize = USER_VA_BASE + 0x4000_0000;

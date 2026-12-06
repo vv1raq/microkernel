@@ -178,8 +178,9 @@ __user_init_start:
     b       fail
 
 fault_test:
-    // 8 GiB — сразу за верхом стека, VMA нет: ядро должно убить процесс.
-    mov     x9, #2
+    // USER_STACK_TOP = USER_VA_BASE (64 GiB) + 4 GiB, VMA нет:
+    // ядро должно убить процесс.
+    mov     x9, #0x11
     lsl     x9, x9, #32
     ldr     x10, [x9]
     b       fail

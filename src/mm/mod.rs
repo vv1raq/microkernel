@@ -54,9 +54,16 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     }
     range::sort(&mut ram[..nram]);
 
-    let uart = crate::console::uart::base();
-    let devs = [Range::new(uart, uart + config::PAGE_SIZE)];
-    mmu::init(&ram[..nram], &devs).map_err(|_| "mmu::init failed")?;
+    // MMIO, нужное сразу: окно консольного UART (PL011 или GENI) из DTB.
+    let mut devs = [z; 1];
+    let nd = if crate::console::uart::present() {
+        let uart = crate::console::uart::base();
+        devs[0] = Range::new(uart, uart + crate::console::uart::size());
+        1
+    } else {
+        0
+    };
+    mmu::init(&ram[..nram], &devs[..nd]).map_err(|_| "mmu::init failed")?;
     mmu::enable_on_this_cpu(true);
     Ok(())
 }

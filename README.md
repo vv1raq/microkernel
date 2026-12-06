@@ -26,6 +26,10 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
   physical address, so one region works across address spaces
 - EL0 user processes with demand paging, user page-fault handling, `mmap`,
   `munmap`, `write` and process teardown on exit/fault
+- User-space IPC and capability syscalls (`endpoint_create`, `send`, `recv`,
+  `call`, `reply`, `cap_dup/mint/transfer/revoke`)
+- FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375
+  (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
 - Built-in self-tests for memory, SMP scheduling, capabilities, IPC, syscalls
   and EL0, run automatically at boot in QEMU
 
@@ -35,6 +39,8 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 .
 ├── .cargo/              # Cargo configuration for the bare-metal target
 ├── src/                 # Kernel source code
+├── docs/                # Platform bring-up notes (SM6375/veux)
+├── tools/               # Host-side helpers (boot image repacking)
 ├── Cargo.toml           # Kernel manifest with release profile
 ├── Makefile             # Build, run, run-el2, clean targets
 ├── build.rs             # Build script wiring linker.ld and optional LOAD_BASE
@@ -65,10 +71,11 @@ execute a small EL0 program. This is not a complete OS and is built for
 educational purposes. Expect breaking changes.
 
 Implemented so far: MMU/PMM, timers and interrupts, SMP scheduler, capabilities
-and IPC, `svc` syscalls, shared memory, futex and EL0 demand paging.
+and IPC, `svc` syscalls, shared memory, futex, EL0 demand paging, user-space
+IPC/capability syscalls and FDT-driven UART for QEMU and Qualcomm GENI.
 
-Next: IPC and capability syscalls for user space, more memory/time syscalls,
-user-space drivers, and a filesystem.
+Next: SM6375 hardware bring-up (see [`docs/sm6375.md`](docs/sm6375.md)), more
+memory/time syscalls, user-space drivers, and a filesystem.
 
 ## License
 
