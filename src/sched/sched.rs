@@ -270,6 +270,9 @@ pub extern "C" fn sched_finish_switch() {
 
 #[no_mangle]
 pub extern "C" fn sched_thread_exit() -> ! {
+    // оборвать IPC-обмены и привязку к процессу до захвата лока планировщика
+    crate::cap::ipc::thread_exit(current());
+    crate::syscall::proc::on_thread_exit(current());
     let _d = smp::lock_irq();
     switch_locked(State::Zombie);
     loop {

@@ -1,0 +1,43 @@
+//! ABI системных вызовов.
+//!
+//! Соглашение: `svc #0`, номер вызова в `x8`, аргументы в `x0..x5`,
+//! результат (или `-errno`) в `x0`. Регистры `x1..x30` ядро сохраняет.
+//!
+//! Номера shm-вызовов выбраны в свободной области, futex совместим по духу
+//! с Linux (`SYS_FUTEX = 98`, операции WAIT/WAKE).
+#![allow(dead_code)]
+
+// ---- shm ----
+/// `shm_create(pages) -> handle`
+pub const SYS_SHM_CREATE: u64 = 64;
+/// `shm_map(handle, hint_va, prot) -> va` (`hint_va = 0` — выбрать адрес)
+pub const SYS_SHM_MAP: u64 = 65;
+/// `shm_unmap(va) -> 0`
+pub const SYS_SHM_UNMAP: u64 = 66;
+/// `shm_close(handle) -> 0`
+pub const SYS_SHM_CLOSE: u64 = 67;
+
+// ---- futex ----
+/// `futex(uaddr, op, val, timeout_ticks) -> 0 | число разбуженных`
+pub const SYS_FUTEX: u64 = 98;
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+
+// ---- прочее ----
+pub const SYS_YIELD: u64 = 124;
+pub const SYS_EXIT: u64 = 93;
+
+// ---- errno (положительные значения; наружу отдаётся -errno) ----
+pub const EPERM: isize = 1;
+pub const ESRCH: isize = 3;
+pub const EBADF: isize = 9;
+pub const EAGAIN: isize = 11;
+pub const ENOMEM: isize = 12;
+pub const EACCES: isize = 13;
+pub const EFAULT: isize = 14;
+pub const EBUSY: isize = 16;
+pub const EEXIST: isize = 17;
+pub const EINVAL: isize = 22;
+pub const EMFILE: isize = 24;
+pub const ENOSYS: isize = 38;
+pub const ETIMEDOUT: isize = 110;

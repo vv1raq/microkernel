@@ -52,6 +52,12 @@ pub const MAX_PORTS: usize = 64;
 pub const PORT_QUEUE_DEPTH: usize = 16;
 pub const MAX_SHM_REGIONS: usize = 32;
 pub const IPC_MSG_WORDS: usize = 8;
+/// Длина очереди ожидающих потоков у объекта (endpoint/port/futex).
+pub const WAIT_QUEUE_LEN: usize = 8;
+
+// ---- Системные вызовы и futex (этап 5) ----
+/// Число слотов futex-таблицы (ключ — физический адрес слова).
+pub const FUTEX_SLOTS: usize = 64;
 
 // ---- Драйверы (этап 5) ----
 pub const MAX_DRIVERS: usize = 16;
@@ -74,6 +80,8 @@ pub const DEFAULT_RAM_SIZE: usize = 512 * 1024 * 1024;
 /// ядра (identity) обязаны быть ниже USER_VA_BASE.
 pub const USER_VA_BASE: usize = 0x1_0000_0000;
 pub const USER_VA_END: usize = 0x80_0000_0000;
+/// Начало области автоматических отображений shared memory (на границе 1 GiB).
+pub const USER_MMAP_BASE: usize = USER_VA_BASE + 0x4000_0000;
 /// Число слотов L1 ядра (по 1 GiB), общих для всех адресных пространств.
 pub const KERNEL_L1_SLOTS: usize = USER_VA_BASE >> 30;
 /// ASID 8 бит; ASID 0 зарезервирован за ядром.

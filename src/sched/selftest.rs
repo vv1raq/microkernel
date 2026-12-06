@@ -102,4 +102,14 @@ pub extern "C" fn ktest_main(_: usize) {
     let (ticks, switches) = sched::stats();
     kprintln!("  ticks={} context switches={}", ticks, switches);
     kprintln!("{}", if ok { "stage 3 selftest PASSED" } else { "stage 3 selftest FAILED" });
+
+    // этап 4: capabilities и объекты ядра (нужен работающий планировщик)
+    if !crate::cap::selftest::run() {
+        kprintln!("stage 4 (capabilities) selftest FAILED");
+    }
+
+    // этап 5: svc-системные вызовы, shm и futex
+    if !crate::syscall::selftest::run() {
+        kprintln!("stage 5 (svc/shm/futex) selftest FAILED");
+    }
 }

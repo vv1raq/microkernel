@@ -348,6 +348,11 @@ impl AddressSpace {
         mmu::translate(self.l0, va)
     }
 
+    /// Права VMA, содержащей `va` (для проверки доступа из syscall-слоя).
+    pub fn vma_prot(&self, va: usize) -> Option<u32> {
+        self.find(va).map(|v| v.prot)
+    }
+
     fn destroy(&mut self) {
         if self.l0 == 0 {
             return;
