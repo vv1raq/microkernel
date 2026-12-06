@@ -1,0 +1,75 @@
+//! Самотесты памяти (запускаются после включения MMU).
+use super::aspace::*;
+use super::{mmu, pmm};
+use crate::config::{self, PAGE_SIZE};
+use crate::kprintln;
+
+macro_rules! check {
+    ($ok:ident, $cond:expr, $name:expr) => {
+        if $cond {
+            kprintln!("  [ ok ] {}", $name);
+        } else {
+            kprintln!("  [FAIL] {}", $name);
+            $ok = false;
+        }
+    };
+}
+
+pub fn run() -> bool {
+    let mut ok = true;
+    kprintln!("mm selftest:");
+    let (_, free0) = pmm::stats();
+
+    // --- PMM ---
+    let a = pmm::alloc_page().unwrap_or(0);
+    check!(ok, a != 0 && a % PAGE_SIZE == 0, "alloc_page aligned");
+    unsafe { *(a as *mut u64) = 0xdead_beef };
+    pmm::free_page(a);
+    let b = pmm::alloc_page().unwrap_or(0);
+    check!(ok, b != 0 && unsafe { *(b as *const u64) } == 0, "recycled page is zeroed");
+    pmm::free_page(b);
+    let c = pmm::alloc_contiguous(16, 16).unwrap_or(0);
+    check!(ok, c != 0 && c % (16 * PAGE_SIZE) == 0, "alloc_contiguous(16) aligned");
+    pmm::free_contiguous(c, 16);
+    let (_, free1) = pmm::stats();
+    check!(ok, free0 == free1, "pmm: no leak after alloc/free");
+
+    // --- MMU: права ядра ---
+    let l0 = mmu::kernel_l0();
+    let img = mmu::kernel_image();
+    let text = mmu::translate(l0, img.start + 0x1000).map(|x| x.1).unwrap_or(0);
+    check!(ok, text != 0 && text & mmu::PXN == 0 && text & (3 << 6) == mmu::AP_RO_EL1, "kernel text is RX");
+    let ram = mmu::translate(l0, img.end).map(|x| x.1).unwrap_or(0);
+    check!(ok, ram != 0 && ram & mmu::PXN != 0 && ram & (3 << 6) == mmu::AP_RW_EL1, "kernel data is RW+XN");
+    let uart = mmu::translate(l0, crate::console::uart::base()).map(|x| x.1).unwrap_or(0);
+    check!(ok, uart != 0 && uart & (7 << 2) == mmu::ATTR_IDX_DEVICE, "UART mapped as device");
+
+    // --- Адресные пространства ---
+    let base = config::USER_VA_BASE;
+    match AddressSpace::new() {
+        Err(_) => check!(ok, false, "aspace create"),
+        Ok(mut a) => {
+            check!(ok, a.map_anon(base, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "map_anon RW");
+            check!(ok, a.map_anon(base, PAGE_SIZE, PROT_READ).is_err(), "overlap rejected");
+            check!(ok, a.map_anon(base + 0x10_0000, PAGE_SIZE, PROT_WRITE | PROT_EXEC).is_err(), "W^X rejected for user");
+            check!(ok, a.map_anon(0x1000, PAGE_SIZE, PROT_READ).is_err(), "kernel VA rejected");
+            check!(ok, a.translate(base).is_none(), "page not present before touch");
+            check!(ok, a.handle_fault(base + PAGE_SIZE, true, false).is_ok(), "demand fault creates page");
+            check!(ok, a.translate(base + PAGE_SIZE).is_some(), "page present after fault");
+            check!(ok, a.handle_fault(base + 8 * PAGE_SIZE, false, false).is_err(), "fault outside VMA rejected");
+            check!(ok, a.handle_fault(base, false, true).is_err(), "exec fault on RW VMA rejected");
+            let data = [0xabu8; 6000];
+            check!(ok, a.write_user(base + 100, &data).is_ok(), "write_user across pages");
+            let mut back = [0u8; 6000];
+            check!(ok, a.read_user(base + 100, &mut back).is_ok() && back == data, "read_user matches");
+            check!(ok, a.unmap(base + PAGE_SIZE, PAGE_SIZE).is_ok() && a.translate(base + PAGE_SIZE).is_none(), "unmap middle page");
+            drop(a);
+        }
+    }
+    let (_, free2) = pmm::stats();
+    check!(ok, free0 == free2, "aspace destroy frees all pages (no leak)");
+
+    let (total, free) = pmm::stats();
+    kprintln!("  PMM: {} / {} pages free ({} MiB free)", free, total, free * PAGE_SIZE >> 20);
+    ok
+}
