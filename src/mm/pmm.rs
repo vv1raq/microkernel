@@ -14,6 +14,9 @@ struct Pmm {
     free_head: usize,
     free_count: usize,
     total_pages: usize,
+    /// Исходные диапазоны RAM (для проверки, что PA принадлежит памяти).
+    ram: [Range; PMM_MAX_RANGES],
+    ram_n: usize,
 }
 
 static PMM: SpinLock<Pmm> = SpinLock::new(Pmm {
@@ -24,6 +27,8 @@ static PMM: SpinLock<Pmm> = SpinLock::new(Pmm {
     free_head: 0,
     free_count: 0,
     total_pages: 0,
+    ram: [Range { start: 0, end: 0 }; PMM_MAX_RANGES],
+    ram_n: 0,
 });
 
 impl Pmm {
@@ -93,6 +98,17 @@ pub fn init(mem: &[Range], reserved: &[Range]) {
     let mut p = PMM.lock();
     p.n = 0;
     let mut n = 0;
+    // Запомнить исходные диапазоны RAM (page-aligned наружу).
+    p.ram_n = 0;
+    let mut rn = 0;
+    for r in mem {
+        let rr = Range::new(
+            range::align_down(r.start, PAGE_SIZE),
+            align_up(r.end, PAGE_SIZE),
+        );
+        range::push(&mut p.ram, &mut rn, rr);
+    }
+    p.ram_n = rn;
     for r in mem {
         let r = range::page_align_inward(*r);
         range::push(&mut p.ranges, &mut n, r);
@@ -159,6 +175,20 @@ pub fn free_contiguous(pa: usize, n: usize) {
 pub fn stats() -> (usize, usize) {
     let p = PMM.lock();
     (p.total_pages, p.free_count + p.bump_remaining_pages())
+}
+
+/// Принадлежит ли физический адрес исходной RAM (а не MMIO-окну).
+/// Используется `device_create`, чтобы не дать замапить память ядра/процессов
+/// как устройство.
+pub fn in_ram(pa: usize) -> bool {
+    let p = PMM.lock();
+    for i in 0..p.ram_n {
+        let r = p.ram[i];
+        if pa >= r.start && pa < r.end {
+            return true;
+        }
+    }
+    false
 }
 
 /// Диапазон [первый диапазон .. bump-курсор): всё, что выдавалось из bump —

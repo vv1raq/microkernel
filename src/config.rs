@@ -50,9 +50,14 @@ pub const MAX_MAPPINGS_PER_PROC: usize = 32;
 pub const MAX_KERNEL_OBJECTS: usize = 512;
 pub const MAX_ENDPOINTS: usize = 64;
 pub const MAX_PORTS: usize = 64;
+/// Максимум объектов-уведомлений (notification/event bitset).
+pub const MAX_NOTIFICATIONS: usize = 64;
 pub const PORT_QUEUE_DEPTH: usize = 16;
 pub const MAX_SHM_REGIONS: usize = 32;
 pub const IPC_MSG_WORDS: usize = 8;
+/// Максимальный размер EL0-образа, который `process_create` копирует из
+/// памяти родителя (страницы-«стейджинг» выделяются из PMM).
+pub const MAX_PROCESS_IMAGE: usize = 64 * 1024;
 /// Длина очереди ожидающих потоков у объекта (endpoint/port/futex).
 pub const WAIT_QUEUE_LEN: usize = 8;
 
@@ -67,6 +72,8 @@ pub const MAX_DEVICES: usize = 32;
 // ---- Файловая система (этап 5) ----
 pub const FS_MAX_NAME_LEN: usize = 255;
 pub const FS_MAX_PATH_LEN: usize = 1024;
+/// Максимум открытых файловых дескрипторов на процесс.
+pub const MAX_FDS_PER_PROC: usize = 32;
 
 // ---- Память (этап 2) ----
 pub const PAGE_SIZE: usize = 4096;
@@ -85,6 +92,11 @@ pub const USER_VA_BASE: usize = 0x10_0000_0000;
 pub const USER_VA_END: usize = 0x80_0000_0000;
 /// Начало области автоматических отображений shared memory (на границе 1 GiB).
 pub const USER_MMAP_BASE: usize = USER_VA_BASE + 0x4000_0000;
+/// Начало кучи (brk/sbrk). Отдельный регион ниже mmap-окна, на 256 MiB.
+pub const USER_HEAP_BASE: usize = USER_VA_BASE + 0x1000_0000;
+/// Максимальный размер кучи: brk не может выйти выше `USER_HEAP_BASE + MAX`.
+/// 64 MiB гарантированно не пересекаются с mmap-окном (1 GiB).
+pub const USER_HEAP_MAX: usize = 64 * 1024 * 1024;
 /// Куда загрузчик копирует первый EL0-образ (4 GiB + 64 KiB).
 pub const USER_CODE_BASE: usize = USER_VA_BASE + 0x1_0000;
 /// Верх пользовательского стека первого процесса (8 GiB).

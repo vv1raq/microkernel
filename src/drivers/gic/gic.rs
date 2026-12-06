@@ -648,6 +648,13 @@ pub fn disable_spi(intid: u32) {
     }
 }
 
+/// Выключить PPI/SGI на заданном ядре (для device IRQ общего вида).
+pub fn disable_percpu(cpu: usize, intid: u32) {
+    if let Some(id) = intid_of(intid) {
+        let _ = with(|gic| gic.enable_interrupt(id, Some(cpu), false));
+    }
+}
+
 /// Подтвердить прерывание (ICC_IAR1_EL1). `1023` — прерываний нет.
 #[inline]
 pub fn ack() -> u32 {

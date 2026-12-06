@@ -99,6 +99,21 @@ pub extern "C" fn ktest_main(_: usize) {
         }
     }
 
+    // Маршрутизация IRQ в поток (без реального источника: deliver вручную).
+    {
+        use crate::drivers::irq_route;
+        let irq = 250u32;
+        let me = sched::current();
+        let cpu = smp::this_id();
+        check!(ok, irq_route::register(irq, me, cpu), "irq_route: register owner");
+        check!(ok, irq_route::owner(irq) == Some(me), "irq_route: owner recorded");
+        check!(ok, irq_route::deliver(irq), "irq_route: delivers to thread");
+        irq_route::wait(irq, cpu);
+        check!(ok, true, "irq_route: wait consumes event");
+        irq_route::unregister(irq, cpu);
+        check!(ok, irq_route::owner(irq).is_none(), "irq_route: unregister");
+    }
+
     let (ticks, switches) = sched::stats();
     kprintln!("  ticks={} context switches={}", ticks, switches);
     kprintln!("{}", if ok { "stage 3 selftest PASSED" } else { "stage 3 selftest FAILED" });

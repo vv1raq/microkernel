@@ -1,8 +1,10 @@
-//! Системные вызовы, shm и futex (этап 5).
+//! Системные вызовы, shm, futex и жизненный цикл процессов.
 //!
 //! * `abi`    — номера вызовов, errno и соглашение о регистрах.
 //! * `proc`   — таблица процессов (CSpace + AddressSpace + отображения shm),
 //!   привязка потоков к процессу.
+//! * `lifecycle` — process_create/thread_create/wait/kill/getpid/gettid и
+//!   exit_group: родитель, зомби и код возврата процесса.
 //! * `shm`    — shared memory через capability: create/map/unmap/close.
 //! * `futex`  — ожидание/пробуждение на 32-битном слове. Ключ таблицы —
 //!   ФИЗИЧЕСКИЙ адрес слова, поэтому один и тот же shm-регион, отображённый
@@ -17,11 +19,15 @@
 
 pub mod abi;
 pub mod cap;
+pub mod device;
 pub mod fault;
 pub mod futex;
+pub mod lifecycle;
 pub mod proc;
 pub mod selftest;
 pub mod shm;
+pub mod time;
+pub mod vfs;
 
 use crate::arch::aarch64::exceptions::{exception_dispatch, TrapFrame};
 use crate::cap::CapError;
@@ -55,10 +61,46 @@ pub fn errno_from_asp(e: AspaceError) -> isize {
     }
 }
 
-/// `mmap(len, prot, hint) -> va`.
-fn mmap(len: usize, prot: u32, hint: usize) -> SysResult<isize> {
+/// `mmap(addr, len, prot, flags, fd, offset) -> va` (Linux ABI subset).
+/// Поддерживает только MAP_ANONYMOUS + MAP_PRIVATE.
+/// `addr = 0` — автоматический выбор, иначе hint (или точный при MAP_FIXED).
+fn mmap(addr: usize, len: usize, prot: u32, flags: u32, _fd: u32, _offset: u64) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
-    proc::with(pid, |p| p.map_anon(hint, len, prot))?.map(|va| va as isize)
+
+    // Проверяем флаги: только анонимная память.
+    let map_anon = abi::MAP_ANONYMOUS as u32;
+    let map_private = abi::MAP_PRIVATE as u32;
+    let map_shared = abi::MAP_SHARED as u32;
+    let map_fixed = abi::MAP_FIXED as u32;
+
+    if flags & map_anon == 0 {
+        return Err(abi::ENOSYS); // файловые отображения не поддерживаются
+    }
+    if flags & map_private == 0 && flags & map_shared == 0 {
+        return Err(abi::EINVAL); // нужен MAP_PRIVATE или MAP_SHARED
+    }
+
+    let fixed = flags & map_fixed != 0;
+    let hint = if addr == 0 { 0 } else { addr };
+
+    proc::with(pid, |p| -> SysResult<isize> {
+        if fixed {
+            // MAP_FIXED: использовать точный адрес, удалить существующие отображения на месте.
+            if hint & (crate::config::PAGE_SIZE - 1) != 0 {
+                return Err(abi::EINVAL);
+            }
+            let end = hint.checked_add(len).ok_or(abi::EINVAL)?;
+            if end > crate::config::USER_VA_END {
+                return Err(abi::ENOMEM);
+            }
+            let _ = p.unmap_range(hint, len);
+            let va = p.map_anon(hint, len, prot)?;
+            Ok(va as isize)
+        } else {
+            let va = p.map_anon(hint, len, prot)?;
+            Ok(va as isize)
+        }
+    })?
 }
 
 /// `munmap(va, len) -> 0`.
@@ -68,24 +110,33 @@ fn munmap(va: usize, len: usize) -> SysResult<isize> {
     Ok(0)
 }
 
-/// `write(fd, buf, len) -> len`; fd 1/2 — консоль.
-fn write(fd: usize, va: usize, len: usize) -> SysResult<isize> {
-    if fd != 1 && fd != 2 {
-        return Err(abi::EBADF);
-    }
-    if len > 64 * 1024 {
-        return Err(abi::EINVAL);
-    }
+/// `mprotect(va, len, prot) -> 0`.
+fn mprotect(va: usize, len: usize, prot: u32) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
-    let mut buf = [0u8; 256];
-    let mut off = 0;
-    while off < len {
-        let n = (len - off).min(buf.len());
-        proc::with(pid, |p| p.read_user(va + off, &mut buf[..n]))??;
-        crate::console::write_bytes(&buf[..n]);
-        off += n;
-    }
-    Ok(len as isize)
+    proc::with(pid, |p| p.mprotect(va, len, prot))??;
+    Ok(0)
+}
+
+/// `brk(addr) -> old_brk`.
+fn brk(addr: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    proc::with(pid, |p| p.set_brk(addr))?.map(|v| v as isize)
+}
+
+/// `sbrk(delta) -> old_brk`.
+fn sbrk(delta: isize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    proc::with(pid, |p| -> SysResult<isize> {
+        let old = p.set_brk(0)?;
+        let new = old.checked_add_signed(delta).ok_or(abi::EINVAL)?;
+        p.set_brk(new)?;
+        Ok(old as isize)
+    })?
+}
+
+/// `write(fd, buf, len) -> len`; делегирует в VFS (поддерживает fd 0/1/2 и открытые файлы).
+fn write(fd: usize, va: usize, len: usize) -> SysResult<isize> {
+    vfs::sys_write(fd, va, len)
 }
 
 /// Диспетчеризация по номеру вызова. Возвращает значение для `x0`.
@@ -95,8 +146,28 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_SHM_MAP => shm::map(a[0] as u32, a[1] as usize, a[2] as u32).map(|va| va as isize),
         abi::SYS_SHM_UNMAP => shm::unmap(a[0] as usize).map(|_| 0),
         abi::SYS_SHM_CLOSE => shm::close(a[0] as u32).map(|_| 0),
-        abi::SYS_MMAP => mmap(a[0] as usize, a[1] as u32, a[2] as usize),
+        abi::SYS_MMAP => mmap(a[0] as usize, a[1] as usize, a[2] as u32, a[3] as u32, a[4] as u32, a[5]),
         abi::SYS_MUNMAP => munmap(a[0] as usize, a[1] as usize),
+        abi::SYS_MPROTECT => mprotect(a[0] as usize, a[1] as usize, a[2] as u32),
+        abi::SYS_BRK => brk(a[0] as usize),
+        abi::SYS_SBRK => sbrk(a[0] as isize),
+        abi::SYS_CLOCK_GETTIME => time::clock_gettime(a[0], a[1] as usize),
+        abi::SYS_NANOSLEEP => time::nanosleep(a[0] as usize, a[1] as usize),
+        abi::SYS_PORT_CREATE => cap::port_create(Rights::ALL).map(|h| h.0 as isize),
+        abi::SYS_PORT_SEND => {
+            cap::port_send(a[0] as u32, a[1], a[2], a[3]).map(|_| 0)
+        }
+        abi::SYS_PORT_RECV => cap::port_recv(a[0] as u32, a[1], a[2], a[3]).map(|n| n as isize),
+        abi::SYS_PORT_PENDING => cap::port_pending(a[0] as u32).map(|n| n as isize),
+        abi::SYS_NOTIFY_CREATE => cap::notify_create(Rights::ALL).map(|h| h.0 as isize),
+        abi::SYS_NOTIFY_SIGNAL => cap::notify_signal(a[0] as u32, a[1]).map(|_| 0),
+        abi::SYS_NOTIFY_WAIT => cap::notify_wait(a[0] as u32, a[1], a[2]).map(|b| b as isize),
+        abi::SYS_CAP_INFO => cap::cap_info(a[0] as u32, a[1]).map(|_| 0),
+        abi::SYS_DEVICE_CREATE => device::device_create(a[0], a[1], a[2]),
+        abi::SYS_DEVICE_MAP => device::device_map(a[0] as u32, a[1], a[2]),
+        abi::SYS_IRQ_REGISTER => device::irq_register(a[0] as u32),
+        abi::SYS_IRQ_WAIT => device::irq_wait(a[0] as u32),
+        abi::SYS_IRQ_UNREGISTER => device::irq_unregister(a[0] as u32),
         abi::SYS_WRITE => write(a[0] as usize, a[1] as usize, a[2] as usize),
         abi::SYS_ENDPOINT_CREATE => cap::endpoint_create(Rights::ALL).map(|h| h.0 as isize),
         abi::SYS_ENDPOINT_CLOSE => cap::endpoint_close(a[0] as u32).map(|_| 0),
@@ -108,6 +179,19 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_CAP_MINT => cap::cap_mint(a[0] as u32, a[1], a[2]).map(|h| h.0 as isize),
         abi::SYS_CAP_TRANSFER => cap::cap_transfer(a[0] as u32, a[1], a[2], a[3]).map(|_| 0),
         abi::SYS_CAP_REVOKE => cap::cap_revoke(a[0] as u32).map(|_| 0),
+        abi::SYS_PROCESS_CREATE => lifecycle::process_create(a[0] as usize, a[1] as usize),
+        abi::SYS_THREAD_CREATE => lifecycle::thread_create(a[0], a[1], a[2], a[3]),
+        abi::SYS_WAIT => lifecycle::wait(a[0], a[1] as usize, a[2]),
+        abi::SYS_KILL => lifecycle::kill(a[0], a[1]),
+        abi::SYS_GETPID => lifecycle::getpid(),
+        abi::SYS_GETTID => lifecycle::gettid(),
+        abi::SYS_EXIT_GROUP => lifecycle::exit_group(a[0] as i64),
+        abi::SYS_OPEN => vfs::sys_open(a[0] as usize, a[1] as u32, a[2] as u32),
+        abi::SYS_READ => vfs::sys_read(a[0] as usize, a[1] as usize, a[2] as usize),
+        abi::SYS_CLOSE => vfs::sys_close(a[0] as usize),
+        abi::SYS_STAT => vfs::sys_stat(a[0] as usize, a[1] as usize),
+        abi::SYS_FSTAT => vfs::sys_fstat(a[0] as usize, a[1] as usize),
+        abi::SYS_LSEEK => vfs::sys_lseek(a[0] as usize, a[1] as isize, a[2] as i32),
         abi::SYS_FUTEX => futex::syscall(a[0] as usize, a[1], a[2], a[3]),
         abi::SYS_YIELD => {
             crate::sched::yield_now();

@@ -58,6 +58,17 @@ pub fn run() -> bool {
             check!(ok, a.translate(base + PAGE_SIZE).is_some(), "page present after fault");
             check!(ok, a.handle_fault(base + 8 * PAGE_SIZE, false, false).is_err(), "fault outside VMA rejected");
             check!(ok, a.handle_fault(base, false, true).is_err(), "exec fault on RW VMA rejected");
+            // mprotect: отдельная одно-страничная VMA, чтобы покрытие было полным.
+            let mp = base + 0x20_0000;
+            check!(ok, a.map_anon(mp, PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "map_anon for mprotect");
+            check!(ok, a.mprotect(mp, PAGE_SIZE, PROT_NONE).is_ok(), "mprotect to PROT_NONE");
+            check!(ok, a.handle_fault(mp, false, false).is_err(), "PROT_NONE fault rejected");
+            check!(ok, a.mprotect(mp, PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "mprotect back to RW");
+            check!(ok, a.handle_fault(mp, true, false).is_ok(), "writable after mprotect");
+            // Частичный mprotect разрезает VMA и не трогает соседнюю страницу.
+            check!(ok, a.mprotect(base, PAGE_SIZE, PROT_READ).is_ok(), "mprotect partial range splits VMA");
+            check!(ok, a.vma_prot(base) == Some(PROT_READ), "partial mprotect updates first page");
+            check!(ok, a.vma_prot(base + PAGE_SIZE) == Some(PROT_READ | PROT_WRITE), "neighbouring VMA unchanged");
             let data = [0xabu8; 6000];
             check!(ok, a.write_user(base + 100, &data).is_ok(), "write_user across pages");
             let mut back = [0u8; 6000];

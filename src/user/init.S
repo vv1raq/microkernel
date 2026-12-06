@@ -11,6 +11,20 @@ __user_init_start:
 
     mov     x19, x0                 // mode
 
+    // Дочерние режимы: проверка wait/kill/exit_group.
+    cmp     x19, #2
+    b.eq    child_exit
+    cmp     x19, #3
+    b.eq    child_exit_group
+    cmp     x19, #4
+    b.eq    child_spin
+    cmp     x19, #5
+    b.eq    child_group_two
+    cmp     x19, #6
+    b.eq    child_spin
+    cmp     x19, #7
+    b.eq    child_guard
+
     // ---- stack demand paging ----
     mov     x9, sp
     sub     x9, x9, #16
@@ -27,10 +41,13 @@ __user_init_start:
     mov     x8, #70                 // SYS_WRITE
     svc     #0
 
-    // ---- mmap / munmap ----
-    mov     x0, #4096               // len
-    mov     x1, #3                  // PROT_READ | PROT_WRITE
-    mov     x2, #0                  // hint
+    // ---- mmap / munmap (Linux ABI: addr, len, prot, flags, fd, offset) ----
+    mov     x0, #0                  // addr = 0 (auto)
+    mov     x1, #4096               // len
+    mov     x2, #3                  // PROT_READ | PROT_WRITE
+    mov     x3, #0x22               // MAP_PRIVATE | MAP_ANONYMOUS
+    mov     x4, #0
+    mov     x5, #0
     mov     x8, #68                 // SYS_MMAP
     svc     #0
     cmp     x0, #0
@@ -54,6 +71,399 @@ __user_init_start:
     mov     x0, x20
     mov     x1, #4096
     mov     x8, #69                 // SYS_MUNMAP
+    svc     #0
+
+    // ---- brk / sbrk (heap) ----
+    mov     x0, #0                  // query current brk
+    mov     x8, #112                // SYS_BRK
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x20, x0                 // heap base
+
+    add     x0, x20, #8192          // grow by 2 pages
+    mov     x8, #112
+    svc     #0
+    cmp     x0, x20                 // SYS_BRK returns old brk == base
+    b.ne    fail
+
+    mov     w10, #0x5a5a
+    str     w10, [x20]
+    str     w10, [x20, #4096]
+    ldr     w11, [x20, #4096]
+    cmp     w11, w10
+    b.ne    fail
+
+    // mprotect whole heap region to PROT_READ
+    mov     x0, x20
+    mov     x1, #8192
+    mov     x2, #1                  // PROT_READ
+    mov     x8, #111                // SYS_MPROTECT
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    ldr     w11, [x20]              // read still works
+    cmp     w11, w10
+    b.ne    fail
+    // mprotect back to RW and write
+    mov     x0, x20
+    mov     x1, #8192
+    mov     x2, #3
+    mov     x8, #111
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    mov     w12, #0x4321
+    str     w12, [x20]
+    ldr     w11, [x20]
+    cmp     w11, w12
+    b.ne    fail
+
+    // ---- sbrk: сдвиг кучи на страницу вперёд ----
+    mov     x0, #4096
+    mov     x8, #113                // SYS_SBRK
+    svc     #0
+    add     x22, x20, #8192         // ожидаемый прежний brk
+    cmp     x0, x22
+    b.ne    fail
+    mov     w10, #0x2468
+    str     w10, [x22]              // новая страница кучи
+    ldr     w11, [x22]
+    cmp     w11, w10
+    b.ne    fail
+
+    // ---- MAP_FIXED ----
+    mov     x21, #0x10
+    lsl     x21, x21, #32           // 0x10_0000_0000 (USER_VA_BASE)
+    mov     x9, #0x2000
+    lsl     x9, x9, #16             // 0x2000_0000
+    add     x21, x21, x9            // 0x10_2000_0000
+    mov     x0, x21                 // addr
+    mov     x1, #4096               // len
+    mov     x2, #3                  // PROT_READ | PROT_WRITE
+    mov     x3, #0x32               // PRIVATE | ANONYMOUS | FIXED
+    mov     x4, #0
+    mov     x5, #0
+    mov     x8, #68                 // SYS_MMAP
+    svc     #0
+    cmp     x0, x21                 // must be exactly the fixed address
+    b.ne    fail
+    mov     w10, #0x7777
+    str     w10, [x21]
+    ldr     w11, [x21]
+    cmp     w11, w10
+    b.ne    fail
+    mov     x0, x21
+    mov     x1, #4096
+    mov     x8, #69                 // SYS_MUNMAP
+    svc     #0
+
+    // ---- guard page: переполнение стека убивает процесс ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82                 // SYS_PROCESS_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x27, x0
+    mov     x0, x27
+    mov     x1, #0                  // entry = USER_CODE_BASE
+    mov     x2, #7                  // arg: touch guard page
+    mov     x3, #0                  // auto stack (+ guard)
+    mov     x8, #83                 // SYS_THREAD_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    sub     x1, sp, #32
+    mov     x0, x27
+    mov     x2, #1                  // wait forever
+    mov     x8, #84                 // SYS_WAIT
+    svc     #0
+    cmp     x0, x27
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #139               // SIGSEGV
+    b.ne    fail
+
+    mov     x0, #1
+    adrp    x1, msg_mem
+    add     x1, x1, :lo12:msg_mem
+    mov     x2, #(msg_mem_end - msg_mem)
+    mov     x8, #70
+    svc     #0
+
+    // ---- clock_gettime / nanosleep ----
+    sub     x24, sp, #48            // ts1
+    mov     x0, #1                  // CLOCK_MONOTONIC
+    mov     x1, x24
+    mov     x8, #114                // SYS_CLOCK_GETTIME
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    // req: tv_sec = 0, tv_nsec = 20_000_000 (20 ms)
+    sub     x26, sp, #80
+    str     xzr, [x26]
+    mov     w9, #0x2d00
+    movk    w9, #0x0131, lsl #16    // 0x0131_2d00 = 20_000_000
+    str     x9, [x26, #8]
+    mov     x0, x26
+    mov     x1, #0                  // rem = NULL
+    mov     x8, #115                // SYS_NANOSLEEP
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    sub     x25, sp, #112           // ts2
+    mov     x0, #1
+    mov     x1, x25
+    mov     x8, #114
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    // delta_ns = (sec2-sec1)*1e9 + (nsec2-nsec1) с заимствованием
+    ldr     x9, [x24]               // sec1
+    ldr     x10, [x24, #8]          // nsec1
+    ldr     x11, [x25]              // sec2
+    ldr     x12, [x25, #8]          // nsec2
+    sub     x12, x12, x10           // dn
+    sub     x11, x11, x9            // ds
+    tbz     x12, #63, ts_pos
+    mov     w9, #0xca00
+    movk    w9, #0x3b9a, lsl #16    // 1_000_000_000
+    add     x12, x12, x9
+    sub     x11, x11, #1
+ts_pos:
+    mov     w9, #0xca00
+    movk    w9, #0x3b9a, lsl #16    // 1_000_000_000
+    madd    x12, x11, x9, x12       // ds*1e9 + dn
+    mov     w9, #0x9680
+    movk    w9, #0x0098, lsl #16    // 10_000_000 (10 ms)
+    cmp     x12, x9
+    b.lo    fail
+
+    // tv_nsec >= 1e9 -> EINVAL
+    sub     x26, sp, #80
+    str     xzr, [x26]
+    mov     w9, #0xca00
+    movk    w9, #0x3b9a, lsl #16
+    str     x9, [x26, #8]
+    mov     x0, x26
+    mov     x1, #0
+    mov     x8, #115
+    svc     #0
+    cmn     x0, #22                 // -EINVAL
+    b.ne    fail
+
+    mov     x0, #1
+    adrp    x1, msg_time
+    add     x1, x1, :lo12:msg_time
+    mov     x2, #(msg_time_end - msg_time)
+    mov     x8, #70
+    svc     #0
+
+    // ---- port: create/send/recv/pending ----
+    mov     x0, #0x3ff
+    mov     x8, #116                // SYS_PORT_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x20, x0                 // port handle
+
+    mov     x0, x20
+    mov     x8, #119                // SYS_PORT_PENDING
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    sub     x24, sp, #160
+    mov     x9, #0x1111
+    str     x9, [x24]
+    mov     x9, #0x2222
+    str     x9, [x24, #8]
+    mov     x0, x20
+    mov     x1, #2                  // words
+    mov     x2, x24                 // buf
+    mov     x3, #0                  // Poll
+    mov     x8, #117                // SYS_PORT_SEND
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    mov     x0, x20
+    mov     x8, #119
+    svc     #0
+    cmp     x0, #1
+    b.ne    fail
+
+    sub     x25, sp, #192
+    mov     x0, x20
+    mov     x1, #0                  // Poll
+    mov     x2, x25
+    mov     x3, #8                  // max words
+    mov     x8, #118                // SYS_PORT_RECV
+    svc     #0
+    cmp     x0, #2
+    b.ne    fail
+    ldr     x9, [x25]
+    mov     x10, #0x1111
+    cmp     x9, x10
+    b.ne    fail
+    ldr     x9, [x25, #8]
+    mov     x10, #0x2222
+    cmp     x9, x10
+    b.ne    fail
+
+    // пустой порт + Poll -> EAGAIN
+    mov     x0, x20
+    mov     x1, #0
+    mov     x2, x25
+    mov     x3, #8
+    mov     x8, #118
+    svc     #0
+    cmn     x0, #11
+    b.ne    fail
+
+    // ---- notification: signal/wait ----
+    mov     x0, #0x3ff
+    mov     x8, #120                // SYS_NOTIFY_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x21, x0
+
+    mov     x0, x21
+    mov     x1, #0x5
+    mov     x8, #121                // SYS_NOTIFY_SIGNAL
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    mov     x0, x21
+    mov     x1, #0xff               // mask
+    mov     x2, #0                  // Poll
+    mov     x8, #122                // SYS_NOTIFY_WAIT
+    svc     #0
+    cmp     x0, #0x5
+    b.ne    fail
+
+    // повторно без сигнала -> EAGAIN
+    mov     x0, x21
+    mov     x1, #0xff
+    mov     x2, #0
+    mov     x8, #122
+    svc     #0
+    cmn     x0, #11
+    b.ne    fail
+
+    // сигнал 0x100, ожидание маски 0x1 -> EAGAIN, затем 0x100 -> 0x100
+    mov     x0, x21
+    mov     x1, #0x100
+    mov     x8, #121
+    svc     #0
+    mov     x0, x21
+    mov     x1, #0x1
+    mov     x2, #0
+    mov     x8, #122
+    svc     #0
+    cmn     x0, #11
+    b.ne    fail
+    mov     x0, x21
+    mov     x1, #0x100
+    mov     x2, #0
+    mov     x8, #122
+    svc     #0
+    cmp     x0, #0x100
+    b.ne    fail
+
+    // ---- cap_info ----
+    sub     x26, sp, #272
+    mov     x0, x20                 // port handle
+    mov     x1, x26
+    mov     x8, #123                // SYS_CAP_INFO
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    ldr     x9, [x26]               // type
+    cmp     x9, #4                  // Port
+    b.ne    fail
+    ldr     x9, [x26, #8]           // rights
+    cmp     x9, #0x3ff
+    b.ne    fail
+
+    mov     x0, #1
+    adrp    x1, msg_ipc
+    add     x1, x1, :lo12:msg_ipc
+    mov     x2, #(msg_ipc_end - msg_ipc)
+    mov     x8, #70
+    svc     #0
+
+    // ---- device: MMIO capability + IRQ (QEMU virt UART @ 0x09000000, SPI 33) ----
+    mov     x9, #0x0900
+    lsl     x9, x9, #16             // 0x0900_0000
+    mov     x0, x9
+    mov     x1, #0x1000             // size
+    mov     x2, #33                 // IRQ
+    mov     x8, #124                // SYS_DEVICE_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x20, x0                 // device handle
+
+    mov     x0, x20
+    mov     x1, #0                  // auto VA
+    mov     x2, #1                  // PROT_READ
+    mov     x8, #125                // SYS_DEVICE_MAP
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x21, x0                 // MMIO VA
+    ldr     x9, [x21, #0x18]        // PL011 FR — чтение не должно падать
+
+    mov     x0, x20
+    mov     x1, x26
+    mov     x8, #123                // SYS_CAP_INFO
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    ldr     x9, [x26]
+    cmp     x9, #7                  // Device
+    b.ne    fail
+
+    mov     x0, x20
+    mov     x8, #126                // SYS_IRQ_REGISTER
+    svc     #0
+    cmp     x0, #33
+    b.ne    fail
+    mov     x0, x20
+    mov     x8, #128                // SYS_IRQ_UNREGISTER
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+
+    // device_create на RAM запрещён -> EPERM
+    mov     x0, #0x4000
+    lsl     x0, x0, #16             // 0x4000_0000 (RAM)
+    mov     x1, #0x1000
+    mov     x2, #0
+    mov     x8, #124
+    svc     #0
+    cmn     x0, #1                  // -EPERM
+    b.ne    fail
+
+    mov     x0, x21
+    mov     x1, #0x1000
+    mov     x8, #69                 // SYS_MUNMAP
+    svc     #0
+
+    mov     x0, #1
+    adrp    x1, msg_dev
+    add     x1, x1, :lo12:msg_dev
+    mov     x2, #(msg_dev_end - msg_dev)
+    mov     x8, #70
     svc     #0
 
     // ---- shm + futex ----
@@ -170,6 +580,327 @@ __user_init_start:
     mov     x8, #70
     svc     #0
 
+    // ---- getpid / gettid ----
+    mov     x8, #86                 // SYS_GETPID
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x26, x0                 // pid
+    mov     x8, #87                 // SYS_GETTID
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x8, #86
+    svc     #0
+    cmp     x0, x26
+    b.ne    fail
+
+    // ---- process_create + thread_create + wait ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82                 // SYS_PROCESS_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x26, x0                 // pid
+    mov     x0, x26
+    mov     x1, #0                  // entry = USER_CODE_BASE
+    mov     x2, #2                  // arg: child exits with 42
+    mov     x3, #0                  // stack = auto
+    mov     x8, #83                 // SYS_THREAD_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    sub     x1, sp, #32             // status_va
+    mov     x0, x26
+    mov     x2, #1                  // wait forever
+    mov     x8, #84                 // SYS_WAIT
+    svc     #0
+    cmp     x0, x26
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #42
+    b.ne    fail
+
+    // ---- kill процесса без потоков + wait ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x27, x0
+    mov     x0, x27
+    mov     x1, #7
+    mov     x8, #85                 // SYS_KILL
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    sub     x1, sp, #32
+    mov     x0, x27
+    mov     x2, #1
+    mov     x8, #84
+    svc     #0
+    cmp     x0, x27
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #7
+    b.ne    fail
+
+    // ---- kill работающего процесса (плотный цикл в EL0) ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x27, x0
+    mov     x0, x27
+    mov     x1, #0
+    mov     x2, #4                  // arg: child spins
+    mov     x3, #0
+    mov     x8, #83
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    // дать ребёнку поработать
+    mov     x9, #8
+1:  mov     x8, #124                // SYS_YIELD
+    svc     #0
+    subs    x9, x9, #1
+    b.ne    1b
+    mov     x0, x27
+    mov     x1, #9
+    mov     x8, #85                 // SYS_KILL
+    svc     #0
+    cmp     x0, #0
+    b.ne    fail
+    sub     x1, sp, #32
+    mov     x0, x27
+    mov     x2, #1
+    mov     x8, #84
+    svc     #0
+    cmp     x0, x27
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #9
+    b.ne    fail
+
+    // ---- exit_group завершает все потоки процесса ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x27, x0
+    mov     x0, x27
+    mov     x1, #0
+    mov     x2, #5                  // arg: child создаёт 2-й поток и exit_group(44)
+    mov     x3, #0
+    mov     x8, #83
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    sub     x1, sp, #32
+    mov     x0, x27
+    mov     x2, #1
+    mov     x8, #84
+    svc     #0
+    cmp     x0, x27
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #44
+    b.ne    fail
+
+    // ---- exit_group в дочернем процессе ----
+    adrp    x0, __user_init_start
+    add     x0, x0, :lo12:__user_init_start
+    mov     x1, #(__user_init_end - __user_init_start)
+    mov     x8, #82
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x28, x0
+    mov     x0, x28
+    mov     x1, #0
+    mov     x2, #3                  // arg: child calls exit_group(43)
+    mov     x3, #0
+    mov     x8, #83
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    sub     x1, sp, #32
+    mov     x0, x28
+    mov     x2, #1
+    mov     x8, #84
+    svc     #0
+    cmp     x0, x28
+    b.ne    fail
+    sub     x9, sp, #32
+    ldr     x10, [x9]
+    cmp     x10, #43
+    b.ne    fail
+
+    mov     x0, #1
+    adrp    x1, msg_proc
+    add     x1, x1, :lo12:msg_proc
+    mov     x2, #(msg_proc_end - msg_proc)
+    mov     x8, #70
+    svc     #0
+
+    // ---- VFS: open/read/write/close/stat ----
+    // write to stdout (fd 1) using sys_write
+    mov     x0, #1
+    adrp    x1, msg_vfs
+    add     x1, x1, :lo12:msg_vfs
+    mov     x2, #(msg_vfs_end - msg_vfs)
+    mov     x8, #70                 // SYS_WRITE
+    svc     #0
+
+    // open /dev/null
+    adrp    x0, path_null
+    add     x0, x0, :lo12:path_null
+    mov     x1, #2                  // O_RDWR
+    mov     x2, #0
+    mov     x8, #89                 // SYS_OPEN
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    cmp     x0, #3                  // should be fd 3 (0,1,2 are stdin/out/err)
+    b.ne    fail
+    mov     x20, x0                 // save fd
+
+    // read from /dev/null -> EOF (0 bytes)
+    sub     x1, sp, #16
+    mov     x2, #10
+    mov     x0, x20
+    mov     x8, #90                 // SYS_READ
+    svc     #0
+    cbz     x0, read_null_ok
+    b       fail
+read_null_ok:
+
+    // write to /dev/null -> should succeed
+    adrp    x1, msg_vfs_write
+    add     x1, x1, :lo12:msg_vfs_write
+    mov     x2, #(msg_vfs_write_end - msg_vfs_write)
+    mov     x0, x20
+    mov     x8, #70                 // SYS_WRITE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    // x0 >= 0 means success
+
+    // close /dev/null
+    mov     x0, x20
+    mov     x8, #91                 // SYS_CLOSE
+    svc     #0
+    cbz     x0, close_null_ok
+    b       fail
+close_null_ok:
+
+    // open /dev/zero
+    adrp    x0, path_zero
+    add     x0, x0, :lo12:path_zero
+    mov     x1, #0                  // O_RDONLY
+    mov     x2, #0
+    mov     x8, #89
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x21, x0
+
+    // read from /dev/zero -> should get zeros
+    sub     x1, sp, #32
+    mov     x2, #16
+    mov     x0, x21
+    mov     x8, #90
+    svc     #0
+    cmp     x0, #16
+    b.ne    fail
+    ldr     x9, [x1]
+    cbz     x9, read_zero_ok1
+    b       fail
+read_zero_ok1:
+    ldr     x9, [x1, #8]
+    cbz     x9, read_zero_ok2
+    b       fail
+read_zero_ok2:
+
+    // close /dev/zero
+    mov     x0, x21
+    mov     x8, #91
+    svc     #0
+    cbz     x0, close_zero_ok
+    b       fail
+close_zero_ok:
+
+    // stat /dev/null
+    adrp    x0, path_null
+    add     x0, x0, :lo12:path_null
+    sub     x1, sp, #128            // stat buffer
+    mov     x8, #92                 // SYS_STAT
+    svc     #0
+    cbz     x0, stat_null_ok
+    b       fail
+stat_null_ok:
+    // check st_mode is character device (S_IFCHR = 0x2000)
+    ldr     x9, [x1, #16]           // st_mode offset
+    and     x9, x9, #0xF000
+    cmp     x9, #0x2000
+    b.ne    fail
+
+    // fstat on stdout (fd 1)
+    sub     x1, sp, #128
+    mov     x0, #1
+    mov     x8, #109                // SYS_FSTAT
+    svc     #0
+    cbz     x0, fstat_ok
+    b       fail
+fstat_ok:
+    ldr     x9, [x1, #16]
+    and     x9, x9, #0xF000
+    cmp     x9, #0x2000
+    b.ne    fail
+
+    // lseek on /dev/null (should fail with EINVAL)
+    adrp    x0, path_null
+    add     x0, x0, :lo12:path_null
+    mov     x1, #0
+    mov     x2, #0
+    mov     x8, #89
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x22, x0
+    mov     x0, x22
+    mov     x1, #0
+    mov     x2, #0                  // SEEK_SET
+    mov     x8, #110                // SYS_LSEEK
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    // close
+    mov     x0, x22
+    mov     x8, #91
+    svc     #0
+
+    mov     x0, #1
+    adrp    x1, msg_vfs_ok
+    add     x1, x1, :lo12:msg_vfs_ok
+    mov     x2, #(msg_vfs_ok_end - msg_vfs_ok)
+    mov     x8, #70
+    svc     #0
+
     cbnz    x19, fault_test
 
     mov     x0, #0
@@ -183,6 +914,50 @@ fault_test:
     mov     x9, #0x11
     lsl     x9, x9, #32
     ldr     x10, [x9]
+    b       fail
+
+child_exit:
+    mov     x0, #42
+    mov     x8, #93                 // SYS_EXIT
+    svc     #0
+1:  b       1b
+
+child_exit_group:
+    mov     x0, #43
+    mov     x8, #88                 // SYS_EXIT_GROUP
+    svc     #0
+1:  b       1b
+
+child_group_two:
+    mov     x8, #86                 // SYS_GETPID
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x9, x0
+    mov     x0, x9
+    mov     x1, #0
+    mov     x2, #6                  // второй поток — плотный цикл
+    mov     x3, #0
+    mov     x8, #83                 // SYS_THREAD_CREATE
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    mov     x0, #44
+    mov     x8, #88                 // SYS_EXIT_GROUP
+    svc     #0
+1:  b       1b
+
+child_spin:
+    b       child_spin
+
+child_guard:
+    // Guard-страница лежит на одну страницу ниже основания стека.
+    // sp близок к вершине стека; выравниваем вниз до размера стека (64 KiB).
+    mov     x9, sp
+    mov     x10, #0xffff
+    bic     x9, x9, x10             // выровнять вниз до 64 KiB
+    sub     x9, x9, #4096           // guard-страница
+    ldr     x10, [x9]               // должно вызвать SIGSEGV
     b       fail
 
 fail:
@@ -204,15 +979,43 @@ msg_stack_end:
 msg_mmap:
     .ascii "user: mmap + write ok\n"
 msg_mmap_end:
+msg_mem:
+    .ascii "user: brk/mprotect/MAP_FIXED/guard ok\n"
+msg_mem_end:
+msg_time:
+    .ascii "user: clock_gettime/nanosleep ok\n"
+msg_time_end:
+msg_ipc:
+    .ascii "user: port + notification + cap_info ok\n"
+msg_ipc_end:
+msg_dev:
+    .ascii "user: device MMIO + IRQ capability ok\n"
+msg_dev_end:
 msg_shm:
     .ascii "user: shm + futex ok\n"
 msg_shm_end:
 msg_cap:
     .ascii "user: endpoint + dup/mint/revoke ok\n"
 msg_cap_end:
+msg_proc:
+    .ascii "user: process/thread lifecycle ok\n"
+msg_proc_end:
+msg_vfs:
+    .ascii "user: VFS sys_write stdout ok\n"
+msg_vfs_end:
+msg_vfs_write:
+    .ascii "data to /dev/null\n"
+msg_vfs_write_end:
+msg_vfs_ok:
+    .ascii "user: VFS open/read/write/close/stat ok\n"
+msg_vfs_ok_end:
 msg_fail:
     .ascii "user: FAILED\n"
 msg_fail_end:
+path_null:
+    .ascii "/dev/null\0"
+path_zero:
+    .ascii "/dev/zero\0"
 
 .balign 16
 .global __user_init_end

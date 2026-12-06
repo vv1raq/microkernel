@@ -47,6 +47,9 @@ pub struct Thread {
     ttbr0: u64,
     /// Код возврата для join(); осмыслен в состоянии Zombie.
     exit_code: i64,
+    /// Процесс убит: поток должен завершиться при первой возможности.
+    kill_pending: bool,
+    kill_code: i64,
     pub name: [u8; 16],
 }
 
@@ -67,6 +70,8 @@ const THREAD_INIT: Thread = Thread {
     idle: false,
     ttbr0: 0,
     exit_code: 0,
+    kill_pending: false,
+    kill_code: 0,
     name: [0; 16],
 };
 
@@ -223,8 +228,10 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
         (*frame).x[0] = arg;
         (*frame).sp_el0 = user_sp as u64;
         (*frame).elr = entry as u64;
-        // EL0t, DAIF замаскированы.
-        (*frame).spsr = 0x3c0;
+        // EL0t с разрешёнными IRQ: таймер должен вытеснять пользователя,
+        // иначе `kill` не сможет остановить процесс в плотном цикле.
+        // При входе в EL1 исключение само маскирует DAIF.
+        (*frame).spsr = 0;
     }
 
     let d = smp::lock_irq();
@@ -372,6 +379,9 @@ fn finish_switch() {
         }
     }
     smp::raw_unlock();
+    // Поток могли убить, пока он стоял в очереди/блокировке. Проверяем после
+    // отпускания лока планировщика, чтобы `sched_thread_exit` мог взять его снова.
+    exit_if_killed();
 }
 
 #[no_mangle]
@@ -381,9 +391,13 @@ pub extern "C" fn sched_finish_switch() {
 
 #[no_mangle]
 pub extern "C" fn sched_thread_exit(code: i64) -> ! {
-    // оборвать IPC-обмены и привязку к процессу до захвата лока планировщика
+    // оборвать IPC-обмены, убрать поток из очередей портов/futex и снять
+    // привязку к процессу до захвата лока планировщика
     crate::cap::ipc::thread_exit(current());
-    crate::syscall::proc::on_thread_exit(current());
+    crate::cap::ops::thread_exit(current());
+    crate::syscall::futex::thread_exit(current());
+    crate::drivers::irq_route::thread_exit(current());
+    crate::syscall::proc::on_thread_exit(current(), code);
     let _d = smp::lock_irq();
     let cur = smp::this().current;
     sc().threads[cur].exit_code = code;
@@ -452,8 +466,49 @@ pub fn wake(tid: Tid) {
     }
 }
 
+/// Пометить поток завершающимся. Если он заблокирован — разбудить; если
+/// выполняется на другом CPU — попросить перепланирование. Фактический выход
+/// произойдёт в `exit_if_killed` на этом потоке (tick/IPI/переключение).
+pub fn kill_thread(tid: Tid, code: i64) {
+    if tid >= config::MAX_THREADS {
+        return;
+    }
+    let d = smp::lock_irq();
+    let s = sc();
+    let t = &mut s.threads[tid];
+    if t.state == State::Free || t.state == State::Zombie || t.idle {
+        smp::unlock_irq(d);
+        return;
+    }
+    t.kill_pending = true;
+    t.kill_code = code;
+    let blocked = t.state == State::Blocked;
+    smp::unlock_irq(d);
+    if blocked {
+        wake(tid);
+    }
+    smp::kick_others();
+}
+
+/// Завершить текущий поток, если его пометили убитым. Вызывается без лока
+/// планировщика (из finish_switch, tick, preempt_check).
+fn exit_if_killed() {
+    let d = smp::lock_irq();
+    let cur = smp::this().current;
+    let code = if cur < config::MAX_THREADS && sc().threads[cur].kill_pending {
+        Some(sc().threads[cur].kill_code)
+    } else {
+        None
+    };
+    smp::unlock_irq(d);
+    if let Some(code) = code {
+        sched_thread_exit(code);
+    }
+}
+
 /// Тик таймера (из IRQ, после EOI).
 pub fn tick() {
+    exit_if_killed();
     smp::raw_lock();
     let cpu = smp::this();
     let s = sc();
@@ -504,6 +559,7 @@ fn preempt_needed(s: &Sched, cur: usize) -> bool {
 
 /// Реакция на IPI перепланирования (из IRQ, после EOI).
 pub fn preempt_check() {
+    exit_if_killed();
     smp::raw_lock();
     let cur = smp::this().current;
     if preempt_needed(sc(), cur) {

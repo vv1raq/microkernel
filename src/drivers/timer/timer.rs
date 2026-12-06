@@ -31,6 +31,18 @@ pub fn uptime_ms() -> u64 {
     counter() / (freq() / 1000).max(1)
 }
 
+/// Время с момента старта в наносекундах (по CNTPCT).
+pub fn uptime_ns() -> u128 {
+    let c = counter() as u128;
+    let f = freq().max(1) as u128;
+    c * 1_000_000_000 / f
+}
+
+/// Период одного тика планировщика в наносекундах.
+pub fn tick_ns() -> u64 {
+    1_000_000_000 / config::SCHED_HZ.max(1) as u64
+}
+
 /// Запустить периодический тик на текущем ядре (PPI включается в GIC отдельно).
 pub fn init_cpu() {
     let interval = freq() / config::SCHED_HZ as u64;

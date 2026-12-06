@@ -9,17 +9,18 @@
 //! блокироваться, поэтому `futex_wait` берёт процесс только для перевода
 //! адреса, а затем ждёт уже без него.
 use super::{abi, errno_from_asp, errno_from_cap, SysResult};
-use crate::cap::cspace::{CSpace, Handle};
+use crate::cap::cspace::{Cap, CSpace, Handle};
 use crate::cap::object::Message;
 use crate::cap::ops::{self, ShmMapping, Wait};
 use crate::cap::{CapError, Rights};
-use crate::config::{self, PAGE_SIZE};
-use crate::mm::aspace::{AddressSpace, AspaceError, PROT_READ, PROT_WRITE};
+use crate::config::{self, MAX_FDS_PER_PROC, PAGE_SIZE};
+use crate::mm::aspace::{AddressSpace, AspaceError, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::mm::mmu;
 use crate::mm::range::align_up;
 use crate::sched;
 use crate::sync::irq::{irq_restore, irq_save};
 use crate::sync::SpinLock;
+use crate::syscall::vfs::FdTable;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 pub const NO_PROC: u16 = u16::MAX;
@@ -32,10 +33,25 @@ pub struct Process {
     next_va: usize,
     /// Сколько потоков привязано (защищено локом таблицы).
     refs: u32,
+    /// Процесс-родитель (NO_PROC — процесс создан ядром).
+    parent: u16,
+    /// Код возврата и признак, что он уже зафиксирован (exit_group/kill).
+    exit_status: i64,
+    exit_status_set: bool,
+    /// Все потоки завершились, но родитель ещё не забрал статус.
+    zombie: bool,
+    /// Таблица файловых дескрипторов.
+    fd_table: FdTable,
+    /// Предел кучи (heap): адрес после последней байта данных.
+    /// Страницы [heap_start, brk) — маппятся по требованию.
+    /// `brk == 0` означает, что куча не инициализирована.
+    brk: usize,
+    /// Начало кучи (фиксируется при первом brk/sbrk).
+    heap_start: usize,
 }
 
 impl Process {
-    fn new() -> SysResult<Self> {
+    fn new(parent: u16) -> SysResult<Self> {
         let asp = AddressSpace::new().map_err(errno_from_asp)?;
         Ok(Self {
             cs: CSpace::new(),
@@ -43,6 +59,13 @@ impl Process {
             maps: [None; config::MAX_MAPPINGS_PER_PROC],
             next_va: config::USER_MMAP_BASE,
             refs: 0,
+            parent,
+            exit_status: 0,
+            exit_status_set: false,
+            zombie: false,
+            fd_table: FdTable::new(),
+            brk: 0,
+            heap_start: 0,
         })
     }
 
@@ -70,6 +93,53 @@ impl Process {
         self.cs.close(h).map_err(errno_from_cap)
     }
 
+    /// Создать port (асинхронная очередь сообщений).
+    pub fn create_port(&mut self, rights: Rights) -> SysResult<Handle> {
+        ops::create_port(&mut self.cs, rights).map_err(errno_from_cap)
+    }
+
+    /// Отправить сообщение в port.
+    pub fn port_send(&mut self, h: Handle, words: &[u64], wait: Wait) -> SysResult<()> {
+        ops::port_send_wait(&self.cs, h, words, wait).map_err(errno_from_cap)
+    }
+
+    /// Принять сообщение из port.
+    pub fn port_recv(&mut self, h: Handle, wait: Wait) -> SysResult<Message> {
+        ops::port_recv(&self.cs, h, wait).map_err(errno_from_cap)
+    }
+
+    /// Число сообщений в очереди port.
+    pub fn port_pending(&self, h: Handle) -> SysResult<usize> {
+        ops::port_pending(&self.cs, h).map_err(errno_from_cap)
+    }
+
+    /// Создать объект-уведомление (bitset).
+    pub fn create_notification(&mut self, rights: Rights) -> SysResult<Handle> {
+        ops::create_notification(&mut self.cs, rights).map_err(errno_from_cap)
+    }
+
+    /// Создать capability на устройство (MMIO + необязательный IRQ).
+    pub fn create_device(&mut self, base: usize, size: usize, irq: u32, rights: Rights) -> SysResult<Handle> {
+        ops::create_device(&mut self.cs, base, size, irq, rights).map_err(errno_from_cap)
+    }
+
+    /// INTID устройства (требует MANAGE).
+    pub fn device_irq(&self, h: Handle) -> SysResult<u32> {
+        ops::device_info(&self.cs, h, Rights::MANAGE)
+            .map(|(_, _, irq)| irq)
+            .map_err(errno_from_cap)
+    }
+
+    /// Установить биты уведомления.
+    pub fn notify_signal(&mut self, h: Handle, bits: u64) -> SysResult<()> {
+        ops::notify_signal(&self.cs, h, bits).map_err(errno_from_cap)
+    }
+
+    /// Ждать биты уведомления; возвращает сработавшие биты.
+    pub fn notify_wait(&mut self, h: Handle, mask: u64, wait: Wait) -> SysResult<u64> {
+        ops::notify_wait(&self.cs, h, mask, wait).map_err(errno_from_cap)
+    }
+
     /// Создать копию capability с нужными правами.
     pub fn cap_dup(&mut self, h: Handle, rights: Rights) -> SysResult<Handle> {
         self.cs.dup(h, rights).map_err(errno_from_cap)
@@ -83,6 +153,11 @@ impl Process {
     /// Отозвать все другие capability на объект.
     pub fn cap_revoke(&mut self, h: Handle) -> SysResult<()> {
         self.cs.revoke(h).map_err(errno_from_cap)
+    }
+
+    /// Сведения о capability (тип, права, badge, эпоха).
+    pub fn cap_info(&self, h: Handle) -> SysResult<Cap> {
+        self.cs.info(h).map_err(errno_from_cap)
     }
 
     /// Отправить сообщение через endpoint (wait решает, блокировать ли).
@@ -146,6 +221,55 @@ impl Process {
                     // Курсор автоматических отображений двигаем только при
                     // автоматическом выборе: явный hint не должен уводить его
                     // к стеку/другим фиксированным областям.
+                    if auto {
+                        let end = align_up(va + len, PAGE_SIZE);
+                        if end > self.next_va {
+                            self.next_va = end;
+                        }
+                    }
+                    return Ok(va);
+                }
+                Err(CapError::Aspace(AspaceError::Overlap)) if auto => {
+                    va = align_up(va + len, PAGE_SIZE);
+                }
+                Err(e) => return Err(errno_from_cap(e)),
+            }
+        }
+        Err(abi::ENOMEM)
+    }
+
+    /// Отобразить MMIO-регион устройства. `hint == 0` — автоматический VA.
+    pub fn map_device(&mut self, h: Handle, hint: usize, prot: u32) -> SysResult<usize> {
+        if self.free_map_slot().is_none() {
+            return Err(abi::ENOMEM);
+        }
+        let (_, len, _) = ops::device_info(&self.cs, h, Rights::NONE).map_err(errno_from_cap)?;
+        if len == 0 {
+            return Err(abi::EINVAL);
+        }
+        let auto = hint == 0;
+        let mut va = if auto {
+            align_up(self.next_va, PAGE_SIZE)
+        } else {
+            if hint & (PAGE_SIZE - 1) != 0 {
+                return Err(abi::EINVAL);
+            }
+            hint
+        };
+        for _ in 0..=config::MAX_MAPPINGS_PER_PROC {
+            if va
+                .checked_add(len)
+                .map_or(true, |end| end > config::USER_VA_END)
+            {
+                return Err(abi::ENOMEM);
+            }
+            match ops::device_map(&self.cs, h, &mut self.asp, va, prot) {
+                Ok(mapping) => {
+                    let Some(slot) = self.free_map_slot() else {
+                        let _ = ops::shm_unmap(&mut self.asp, mapping);
+                        return Err(abi::ENOMEM);
+                    };
+                    self.maps[slot] = Some(mapping);
                     if auto {
                         let end = align_up(va + len, PAGE_SIZE);
                         if end > self.next_va {
@@ -246,6 +370,58 @@ impl Process {
         self.asp.read_user(va, out).map_err(errno_from_asp)
     }
 
+    /// Проверить права VMA на диапазон, не создавая страниц.
+    fn check_range_prot(&self, va: usize, len: usize, prot: u32) -> SysResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = va.checked_add(len).ok_or(abi::EFAULT)?;
+        let mut a = va;
+        while a < end {
+            let p = self.asp.vma_prot(a).ok_or(abi::EFAULT)?;
+            if p & prot != prot {
+                return Err(abi::EACCES);
+            }
+            // Переходим к следующей странице: внутри одной страницы VMA не
+            // может смениться, поэтому достаточно проверить её начало.
+            a = (a & !(PAGE_SIZE - 1)).checked_add(PAGE_SIZE).ok_or(abi::EFAULT)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_readable(&self, va: usize, len: usize) -> SysResult<()> {
+        self.check_range_prot(va, len, PROT_READ)
+    }
+
+    pub fn check_exec(&self, va: usize) -> SysResult<()> {
+        if self.asp.vma_prot(va).ok_or(abi::EFAULT)? & PROT_EXEC == 0 {
+            return Err(abi::EACCES);
+        }
+        Ok(())
+    }
+
+    /// Пользовательский указатель стека должен указывать внутрь RW-VMA.
+    pub fn check_stack(&self, sp: usize) -> SysResult<()> {
+        if sp == 0 {
+            return Err(abi::EINVAL);
+        }
+        let p = self.asp.vma_prot(sp - 1).ok_or(abi::EFAULT)?;
+        if p & (PROT_READ | PROT_WRITE) != (PROT_READ | PROT_WRITE) {
+            return Err(abi::EACCES);
+        }
+        Ok(())
+    }
+
+    pub fn read_user_checked(&mut self, va: usize, out: &mut [u8]) -> SysResult<()> {
+        self.check_range_prot(va, out.len(), PROT_READ)?;
+        self.read_user(va, out)
+    }
+
+    pub fn write_user_checked(&mut self, va: usize, data: &[u8]) -> SysResult<()> {
+        self.check_range_prot(va, data.len(), PROT_WRITE)?;
+        self.write_user(va, data)
+    }
+
     pub fn sync_exec(&mut self, va: usize, len: usize) {
         self.asp.sync_exec(va, len)
     }
@@ -285,9 +461,80 @@ impl Process {
         self.asp.translate(va).map(|(pa, _)| pa)
     }
 
+    /// Доступ к таблице файловых дескрипторов.
+    pub fn fd_table_mut(&mut self) -> &mut FdTable {
+        &mut self.fd_table
+    }
+
     /// CSpace процесса (для cross-process capability transfer).
     fn cs_mut(&mut self) -> &mut CSpace {
         &mut self.cs
+    }
+
+    /// Текущий предел кучи (`0`, если куча ещё не инициализирована).
+    pub fn get_brk(&self) -> usize {
+        self.brk
+    }
+
+    /// Установить/получить brk. `new_brk == 0` — вернуть текущий brk.
+    /// Иначе новый предел выравнивается вверх до страницы и куча
+    /// расширяется/сужается соответствующим числом анонимных страниц.
+    /// Возвращает прежний brk.
+    pub fn set_brk(&mut self, new_brk: usize) -> SysResult<usize> {
+        let old_brk = if self.brk == 0 {
+            self.heap_start = config::USER_HEAP_BASE;
+            self.brk = self.heap_start;
+            self.heap_start
+        } else {
+            self.brk
+        };
+
+        if new_brk == 0 {
+            return Ok(old_brk);
+        }
+
+        let new_brk = align_up(new_brk, PAGE_SIZE);
+        let heap_limit = self.heap_start + config::USER_HEAP_MAX;
+        if new_brk < self.heap_start || new_brk > heap_limit {
+            return Err(abi::ENOMEM);
+        }
+
+        if new_brk > old_brk {
+            self.asp
+                .map_anon(old_brk, new_brk - old_brk, PROT_READ | PROT_WRITE)
+                .map_err(errno_from_asp)?;
+        } else if new_brk < old_brk {
+            // `unmap` освобождает страницы и вырезает диапазон из списка VMA,
+            // поэтому при повторном росте куча снова создаётся с нуля.
+            self.asp
+                .unmap(new_brk, old_brk - new_brk)
+                .map_err(errno_from_asp)?;
+        }
+        self.brk = new_brk;
+        Ok(old_brk)
+    }
+
+    /// mprotect: изменить защиту памяти в диапазоне.
+    pub fn mprotect(&mut self, va: usize, len: usize, prot: u32) -> SysResult<()> {
+        self.asp.mprotect(va, len, prot).map_err(errno_from_asp)
+    }
+
+    /// Создать guard-страницу (PROT_NONE) непосредственно под стеком.
+    /// `stack_base` — нижняя граница стека. Страница физически не маппится:
+    /// обращение к ней вызовет page fault, который `handle_fault` отклонит.
+    pub fn create_stack_guard(&mut self, stack_base: usize) -> SysResult<()> {
+        let guard = stack_base.checked_sub(PAGE_SIZE).ok_or(abi::EINVAL)?;
+        if guard < config::USER_VA_BASE {
+            return Err(abi::EINVAL);
+        }
+        // Если диапазон уже занят (например, стек перекрывает соседний VMA),
+        // guard-страницу не создаём.
+        if self.asp.overlaps(guard, stack_base) {
+            return Ok(());
+        }
+        self.asp
+            .map_anon(guard, PAGE_SIZE, PROT_NONE)
+            .map_err(errno_from_asp)
     }
 }
 
@@ -325,10 +572,22 @@ fn table<R>(f: impl FnOnce(&mut ProcTable) -> R) -> R {
     r
 }
 
-/// Создать процесс (без привязки потоков).
+/// Создать процесс без родителя (загрузчик ядра, самотесты).
 pub fn create() -> SysResult<u16> {
-    let p = Process::new()?;
-    table(|t| {
+    create_with_parent(NO_PROC)
+}
+
+/// Создать дочерний процесс; `parent` должен существовать и быть живым.
+pub fn create_child(parent: u16) -> SysResult<u16> {
+    if !is_alive(parent)? {
+        return Err(abi::ESRCH);
+    }
+    create_with_parent(parent)
+}
+
+fn create_with_parent(parent: u16) -> SysResult<u16> {
+    let p = Process::new(parent)?;
+    let pid = table(|t| -> SysResult<u16> {
         let i = t
             .procs
             .iter()
@@ -336,7 +595,188 @@ pub fn create() -> SysResult<u16> {
             .ok_or(abi::EMFILE)?;
         t.procs[i] = Some(p);
         Ok(i as u16)
+    })?;
+    // Инициализировать stdin/stdout/stderr для пользовательских процессов.
+    crate::syscall::vfs::init_std_fds(pid)?;
+    Ok(pid)
+}
+
+/// Жив ли процесс (существует и ещё не стал зомби).
+pub fn is_alive(pid: u16) -> SysResult<bool> {
+    if pid as usize >= config::MAX_PROCESSES {
+        return Ok(false);
+    }
+    table(|t| {
+        Ok(t.procs[pid as usize]
+            .as_ref()
+            .map_or(false, |p| !p.zombie))
     })
+}
+
+/// Является ли `child` прямым потомком `parent` (в том числе зомби).
+pub fn is_child(parent: u16, child: u16) -> bool {
+    if child as usize >= config::MAX_PROCESSES || parent == child {
+        return false;
+    }
+    table(|t| {
+        t.procs[child as usize]
+            .as_ref()
+            .map_or(false, |p| p.parent == parent)
+    })
+}
+
+/// Зафиксировать код возврата процесса (первый вызов побеждает).
+pub fn set_exit_status(pid: u16, status: i64) -> SysResult<()> {
+    table(|t| -> SysResult<()> {
+        let p = t
+            .procs
+            .get_mut(pid as usize)
+            .and_then(|s| s.as_mut())
+            .ok_or(abi::ESRCH)?;
+        if !p.exit_status_set {
+            p.exit_status = status;
+            p.exit_status_set = true;
+        }
+        Ok(())
+    })
+}
+
+/// Если потоков не осталось — перевести процесс в зомби (или уничтожить
+/// процесс, созданный ядром). Код возврата берётся из аргумента, если он ещё
+/// не был зафиксирован `exit_group`/`kill`.
+fn exit_if_idle(pid: u16, code: i64) {
+    let p = table(|t| -> Option<Process> {
+        let slot = t.procs.get_mut(pid as usize)?;
+        let p = slot.as_mut()?;
+        if p.refs != 0 {
+            return None;
+        }
+        if !p.exit_status_set {
+            p.exit_status = code;
+            p.exit_status_set = true;
+        }
+        p.zombie = true;
+        if p.parent == NO_PROC {
+            reparent_children(t, pid);
+            t.procs[pid as usize].take()
+        } else {
+            None
+        }
+    });
+    // Drop (снятие отображений, CSpace, таблицы страниц) — вне лока.
+    if let Some(p) = p {
+        drop(p);
+        reap_orphans();
+    }
+}
+
+/// Перевести процесс в зомби, если у него уже нет потоков. Нужен для `kill`
+/// процесса, который ещё не успел запустить первый поток.
+pub fn zombify_if_idle(pid: u16) -> SysResult<()> {
+    let p = table(|t| -> SysResult<Option<Process>> {
+        let slot = t.procs.get_mut(pid as usize).ok_or(abi::ESRCH)?;
+        let p = slot.as_mut().ok_or(abi::ESRCH)?;
+        if p.refs != 0 {
+            return Ok(None);
+        }
+        p.zombie = true;
+        if p.parent == NO_PROC {
+            reparent_children(t, pid);
+            Ok(t.procs[pid as usize].take())
+        } else {
+            Ok(None)
+        }
+    })?;
+    if let Some(p) = p {
+        drop(p);
+        reap_orphans();
+    }
+    Ok(())
+}
+
+/// Разбудить/пометить завершающимися все потоки процесса, кроме `skip`.
+pub fn signal_threads(pid: u16, code: i64, skip: Option<usize>) {
+    let mut tids = [0usize; config::MAX_THREADS];
+    let mut n = 0;
+    for tid in 0..config::MAX_THREADS {
+        if Some(tid) == skip {
+            continue;
+        }
+        if BIND[tid].load(Ordering::Acquire) == pid {
+            tids[n] = tid;
+            n += 1;
+        }
+    }
+    for &tid in &tids[..n] {
+        sched::kill_thread(tid, code);
+    }
+}
+
+/// Забрать зомби-ребёнка. `target == NO_PROC` — любой ребёнок.
+/// `Ok(None)` — дети есть, но никто ещё не завершился; `ECHILD` — детей нет.
+pub fn try_wait(parent: u16, target: u16) -> SysResult<Option<(u16, i64)>> {
+    let out = table(|t| -> SysResult<Option<(u16, i64, Process)>> {
+        let mut found = false;
+        for i in 0..config::MAX_PROCESSES {
+            let Some(p) = t.procs[i].as_ref() else {
+                continue;
+            };
+            if p.parent != parent {
+                continue;
+            }
+            if target != NO_PROC && target as usize != i {
+                continue;
+            }
+            found = true;
+            if p.zombie && p.refs == 0 {
+                let status = p.exit_status;
+                reparent_children(t, i as u16);
+                let p = t.procs[i].take().expect("child exists");
+                return Ok(Some((i as u16, status, p)));
+            }
+        }
+        if !found {
+            return Err(abi::ECHILD);
+        }
+        Ok(None)
+    })?;
+    match out {
+        Some((pid, status, p)) => {
+            drop(p);
+            reap_orphans();
+            Ok(Some((pid, status)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Дети уничтоженного процесса становятся «корневыми»: когда они завершатся,
+/// их ресурсы освободятся автоматически, даже если родителя уже нет.
+fn reparent_children(t: &mut ProcTable, pid: u16) {
+    for p in t.procs.iter_mut().flatten() {
+        if p.parent == pid {
+            p.parent = NO_PROC;
+        }
+    }
+}
+
+/// Уничтожить осиротевшие зомби (родителя больше нет). Вызывается после
+/// операций, которые могли осиротить процесс.
+fn reap_orphans() {
+    loop {
+        let p = table(|t| -> Option<Process> {
+            let i = t.procs.iter().position(|s| {
+                s.as_ref()
+                    .map_or(false, |p| p.parent == NO_PROC && p.zombie && p.refs == 0)
+            })?;
+            reparent_children(t, i as u16);
+            t.procs[i].take()
+        });
+        match p {
+            Some(p) => drop(p),
+            None => break,
+        }
+    }
 }
 
 /// Выполнить операцию над процессом (короткая критическая секция).
@@ -362,19 +802,6 @@ pub fn with_sys<R>(pid: u16, f: impl FnOnce(&mut Process) -> SysResult<R>) -> Sy
             .ok_or(abi::ESRCH)?;
         f(p)
     })
-}
-
-/// tid → pid текущей привязки потока.
-pub fn pid_of(tid: usize) -> Option<u16> {
-    if tid >= config::MAX_THREADS {
-        return None;
-    }
-    let pid = BIND[tid].load(Ordering::Acquire);
-    if pid == NO_PROC {
-        None
-    } else {
-        Some(pid)
-    }
 }
 
 /// Передать capability из CSpace процесса `src_pid` в CSpace процесса `dst_pid`.
@@ -409,10 +836,12 @@ pub fn destroy(pid: u16) -> SysResult<()> {
         if slot.as_ref().ok_or(abi::ESRCH)?.refs != 0 {
             return Err(abi::EBUSY);
         }
-        Ok(slot.take())
+        reparent_children(t, pid);
+        Ok(t.procs[pid as usize].take())
     })?;
     // Drop (снятие отображений, освобождение CSpace/AddressSpace) — вне лока.
     drop(p);
+    reap_orphans();
     Ok(())
 }
 
@@ -497,27 +926,12 @@ pub fn current() -> Option<u16> {
     }
 }
 
-/// Уничтожить процесс, если на него больше не привязан ни один поток.
-fn destroy_if_idle(pid: u16) {
-    let p = table(|t| -> Option<Process> {
-        let slot = t.procs.get_mut(pid as usize)?;
-        if slot.as_ref()?.refs == 0 {
-            slot.take()
-        } else {
-            None
-        }
-    });
-    // Drop (снятие отображений, CSpace, таблицы страниц) — вне лока.
-    if let Some(p) = p {
-        drop(p);
-    }
-}
-
 /// Вызывается из `sched_thread_exit`: снять привязку и, если это был последний
-/// поток процесса, уничтожить процесс (его адресное пространство уже не активно).
-pub fn on_thread_exit(tid: usize) {
+/// поток процесса, либо оставить зомби для родителя, либо освободить
+/// процесс, созданный ядром (его адресное пространство уже не активно).
+pub fn on_thread_exit(tid: usize, code: i64) {
     if let Ok(Some(pid)) = detach(tid) {
-        destroy_if_idle(pid);
+        exit_if_idle(pid, code);
     }
 }
 

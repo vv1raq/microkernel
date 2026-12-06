@@ -14,6 +14,7 @@ use core::ptr::{copy_nonoverlapping, read_volatile};
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
+pub const PROT_NONE: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AspaceError {
@@ -38,7 +39,7 @@ impl From<MapError> for AspaceError {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Anon,
     Phys,
 }
@@ -50,6 +51,8 @@ struct Vma {
     prot: u32,
     kind: Kind,
 }
+
+const EMPTY_VMA: Vma = Vma { start: 0, end: 0, prot: 0, kind: Kind::Anon };
 
 static ASIDS: SpinLock<[u64; config::MAX_ASIDS / 64]> = SpinLock::new([1, 0, 0, 0]); // ASID 0 занят
 
@@ -71,7 +74,14 @@ fn free_asid(a: u16) {
 
 fn user_attr(prot: u32) -> u64 {
     let mut a = ATTR_IDX_NORMAL | SH_INNER | AF | NG | PXN;
-    a |= if prot & PROT_WRITE != 0 { AP_RW_ALL } else { AP_RO_ALL };
+    if prot & PROT_READ == 0 {
+        // PROT_NONE (или write-only без чтения): EL0 не имеет доступа.
+        a |= AP_RO_EL1;
+    } else if prot & PROT_WRITE != 0 {
+        a |= AP_RW_ALL;
+    } else {
+        a |= AP_RO_ALL;
+    }
     if prot & PROT_EXEC == 0 {
         a |= UXN;
     }
@@ -90,7 +100,8 @@ fn check_range(va: usize, len: usize) -> Result<usize, AspaceError> {
 }
 
 fn check_prot(prot: u32) -> Result<(), AspaceError> {
-    if prot == 0 || prot & !7 != 0 || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0) {
+    // PROT_NONE (0) допустим: guard-страницы и защищённые регионы.
+    if prot & !7 != 0 || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0) {
         return Err(AspaceError::BadProt); // W^X и для пользователя
     }
     Ok(())
@@ -158,7 +169,7 @@ impl AddressSpace {
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) self.ttbr0(), options(nostack)) };
     }
 
-    fn overlaps(&self, s: usize, e: usize) -> bool {
+    pub(crate) fn overlaps(&self, s: usize, e: usize) -> bool {
         self.vmas[..self.nvma].iter().any(|v| s < v.end && e > v.start)
     }
 
@@ -166,15 +177,30 @@ impl AddressSpace {
         self.vmas[..self.nvma].iter().copied().find(|v| va >= v.start && va < v.end)
     }
 
-    fn add_vma(&mut self, s: usize, e: usize, prot: u32, kind: Kind) -> Result<(), AspaceError> {
+    /// Проверить, что диапазон можно добавить в список VMA: нет пересечений
+    /// и есть свободный слот. Вызывается до маппинга страниц, чтобы ошибка
+    /// не оставляла после себя частичных изменений.
+    fn check_can_add(&self, s: usize, e: usize) -> Result<(), AspaceError> {
         if self.overlaps(s, e) {
             return Err(AspaceError::Overlap);
         }
         if self.nvma >= config::MAX_MAPPINGS_PER_PROC {
             return Err(AspaceError::TooManyMappings);
         }
+        Ok(())
+    }
+
+    /// Зафиксировать VMA без повторных проверок. Допустимо только после
+    /// успешного `check_can_add` для того же диапазона.
+    pub(crate) fn commit_vma(&mut self, s: usize, e: usize, prot: u32, kind: Kind) {
+        debug_assert!(self.nvma < config::MAX_MAPPINGS_PER_PROC);
         self.vmas[self.nvma] = Vma { start: s, end: e, prot, kind };
         self.nvma += 1;
+    }
+
+    fn add_vma(&mut self, s: usize, e: usize, prot: u32, kind: Kind) -> Result<(), AspaceError> {
+        self.check_can_add(s, e)?;
+        self.commit_vma(s, e, prot, kind);
         Ok(())
     }
 
@@ -192,7 +218,11 @@ impl AddressSpace {
         if pa & (PAGE_SIZE - 1) != 0 {
             return Err(AspaceError::BadRange);
         }
-        self.add_vma(va, end, prot, Kind::Phys)?;
+        // VMA добавляем только после успешного маппинга: откат при ошибке
+        // тогда не трогает список VMA и не может потребовать split или
+        // лишний слот. Пересечения и ёмкость проверяем заранее — до того,
+        // как занять физические страницы и таблицы.
+        self.check_can_add(va, end)?;
         let mut attr = user_attr(prot);
         if device {
             attr = (attr & !(0b111 << 2) & !(3 << 8)) | ATTR_IDX_DEVICE | SH_OUTER | UXN;
@@ -214,10 +244,10 @@ impl AddressSpace {
                 o += PAGE_SIZE;
             }
             mmu::tlb_flush_asid(self.asid);
-            drop(_g);
-            self.remove_vmas(va, end);
             return res;
         }
+        drop(_g);
+        self.commit_vma(va, end, prot, Kind::Phys);
         Ok(())
     }
 
@@ -360,6 +390,110 @@ impl AddressSpace {
 
     pub fn translate(&self, va: usize) -> Option<(usize, u64)> {
         mmu::translate(self.l0, va)
+    }
+
+    /// Изменить защиту памяти в диапазоне [va, va+len).
+    /// Диапазон должен быть покрыт анонимными VMA; при необходимости VMA
+    /// разрезаются, чтобы границы изменили защиту только внутри диапазона.
+    pub fn mprotect(&mut self, va: usize, len: usize, prot: u32) -> Result<(), AspaceError> {
+        check_prot(prot)?;
+        let end = check_range(va, len)?;
+
+        // Собираем пересекающиеся VMA и проверяем, что диапазон покрыт без дырок.
+        let mut hits = [EMPTY_VMA; config::MAX_MAPPINGS_PER_PROC];
+        let mut nhit = 0usize;
+        for i in 0..self.nvma {
+            let v = self.vmas[i];
+            if v.start < end && v.end > va {
+                if v.kind != Kind::Anon {
+                    return Err(AspaceError::Permission);
+                }
+                if nhit >= hits.len() {
+                    return Err(AspaceError::TooManyMappings);
+                }
+                hits[nhit] = v;
+                nhit += 1;
+            }
+        }
+        if nhit == 0 {
+            return Err(AspaceError::NotMapped);
+        }
+        // Сортировка вставками по началу.
+        for i in 1..nhit {
+            let key = hits[i];
+            let mut j = i;
+            while j > 0 && hits[j - 1].start > key.start {
+                hits[j] = hits[j - 1];
+                j -= 1;
+            }
+            hits[j] = key;
+        }
+        let mut cursor = va;
+        for h in &hits[..nhit] {
+            if h.start > cursor {
+                return Err(AspaceError::NotMapped); // дырка в покрытии
+            }
+            if h.end > cursor {
+                cursor = h.end;
+            }
+        }
+        if cursor < end {
+            return Err(AspaceError::NotMapped);
+        }
+
+        // Перестраиваем список: части вне диапазона сохраняют прежнюю защиту,
+        // пересечение получает новую. Каждая VMA может распасться максимум на 3.
+        let mut out = [EMPTY_VMA; config::MAX_MAPPINGS_PER_PROC + 2];
+        let mut n = 0usize;
+        for i in 0..self.nvma {
+            let v = self.vmas[i];
+            if v.end <= va || v.start >= end {
+                if n >= out.len() {
+                    return Err(AspaceError::TooManyMappings);
+                }
+                out[n] = v;
+                n += 1;
+                continue;
+            }
+            if v.start < va {
+                out[n] = Vma { end: va, ..v };
+                n += 1;
+            }
+            let s = v.start.max(va);
+            let e = v.end.min(end);
+            if n >= out.len() {
+                return Err(AspaceError::TooManyMappings);
+            }
+            out[n] = Vma { start: s, end: e, prot, kind: v.kind };
+            n += 1;
+            if v.end > end {
+                if n >= out.len() {
+                    return Err(AspaceError::TooManyMappings);
+                }
+                out[n] = Vma { start: end, ..v };
+                n += 1;
+            }
+        }
+        if n > self.vmas.len() {
+            return Err(AspaceError::TooManyMappings);
+        }
+
+        {
+            let _g = PT_LOCK.lock();
+            let mut a = va;
+            while a < end {
+                // Меняем атрибуты уже отображённых страниц, сохраняя данные.
+                mmu::set_attr(self.l0, a, user_attr(prot) | SW_OWNED);
+                a += PAGE_SIZE;
+            }
+            mmu::tlb_flush_asid(self.asid);
+        }
+
+        for i in 0..n {
+            self.vmas[i] = out[i];
+        }
+        self.nvma = n;
+        Ok(())
     }
 
     /// Права VMA, содержащей `va` (для проверки доступа из syscall-слоя).

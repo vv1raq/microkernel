@@ -219,6 +219,145 @@ pub fn port_pending(cs: &CSpace, h: Handle) -> Result<usize, CapError> {
     object::with(|t| t.port_mut(cap.obj).map(|p| p.len()))
 }
 
+// ---------- Notification (уведомления/события) ----------
+
+pub fn create_notification(cs: &mut CSpace, rights: Rights) -> Result<Handle, CapError> {
+    let o = object::create(ObjType::Notification, 0, 0)?;
+    cs.insert_new(o, rights, 0)
+}
+
+/// Установить биты уведомления (логическое ИЛИ) и разбудить ждущих.
+pub fn notify_signal(cs: &CSpace, h: Handle, bits: u64) -> Result<(), CapError> {
+    let cap = cs.lookup(h, ObjType::Notification, Rights::SEND)?;
+    let mut wake = [0u16; config::WAIT_QUEUE_LEN];
+    let mut n = 0usize;
+    object::with(|t| -> Result<(), CapError> {
+        let p = t.notif_mut(cap.obj)?;
+        p.bits |= bits;
+        while n < wake.len() {
+            match p.waiter.pop() {
+                Some(tid) => {
+                    wake[n] = tid as u16;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    })?;
+    for i in 0..n {
+        sched::wake(wake[i] as usize);
+    }
+    Ok(())
+}
+
+/// Дождаться любого из битов `mask` (mask == 0 — любой), вернуть и сбросить
+/// сработавшие биты.
+pub fn notify_wait(cs: &CSpace, h: Handle, mask: u64, wait: Wait) -> Result<u64, CapError> {
+    let me = sched::current();
+    let register = wait != Wait::Poll;
+    let deadline = match wait {
+        Wait::Ticks(n) => sched::ticks().saturating_add(n),
+        _ => 0,
+    };
+    let mask = if mask == 0 { u64::MAX } else { mask };
+    let mut last_obj: Option<ObjRef> = None;
+    let res = loop {
+        let cap = match cs.lookup(h, ObjType::Notification, Rights::RECV) {
+            Ok(c) => c,
+            Err(e) => break Err(e),
+        };
+        last_obj = Some(cap.obj);
+        let got = object::with(|t| -> Result<Option<u64>, CapError> {
+            let p = t.notif_mut(cap.obj)?;
+            let matched = p.bits & mask;
+            if matched != 0 {
+                p.bits &= !matched;
+                return Ok(Some(matched));
+            }
+            if !register {
+                return Err(CapError::WouldBlock);
+            }
+            if !p.waiter.push(me) {
+                return Err(CapError::Busy);
+            }
+            Ok(None)
+        });
+        match got {
+            Ok(Some(bits)) => break Ok(bits),
+            Err(e) => break Err(e),
+            Ok(None) => {}
+        }
+        match wait {
+            Wait::Forever => sched::block_current(),
+            Wait::Ticks(_) => {
+                if sched::ticks() >= deadline {
+                    break Err(CapError::Timeout);
+                }
+                sched::sleep_ticks(1);
+            }
+            Wait::Poll => {}
+        }
+    };
+    if register {
+        if let Some(o) = last_obj {
+            let _ = object::with(|t| -> Result<(), CapError> {
+                t.notif_mut(o)?.waiter.remove(me);
+                Ok(())
+            });
+        }
+    }
+    res
+}
+
+// ---------- Device (MMIO + IRQ для EL0-драйверов) ----------
+
+pub fn create_device(cs: &mut CSpace, base: usize, size: usize, irq: u32, rights: Rights) -> Result<Handle, CapError> {
+    if size == 0 || base & (PAGE_SIZE - 1) != 0 || size & (PAGE_SIZE - 1) != 0 {
+        return Err(CapError::BadArgs);
+    }
+    let o = object::create(ObjType::Device, base, size)?;
+    let h = cs.insert_new(o, rights, 0)?;
+    object::with(|t| -> Result<(), CapError> {
+        t.device_mut(o)?.irq = irq;
+        Ok(())
+    })?;
+    Ok(h)
+}
+
+/// (физический базовый адрес, размер, INTID) устройства.
+pub fn device_info(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize, u32), CapError> {
+    let cap = cs.lookup(h, ObjType::Device, need)?;
+    object::with(|t| {
+        let d = t.device_mut(cap.obj)?;
+        Ok((d.base, d.size, d.irq))
+    })
+}
+
+/// Отобразить MMIO-регион устройства в адресное пространство (device-память).
+pub fn device_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: u32) -> Result<ShmMapping, CapError> {
+    let mut need = Rights::MAP;
+    if prot & PROT_READ != 0 {
+        need = need | Rights::READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        need = need | Rights::WRITE;
+    }
+    let cap = cs.lookup(h, ObjType::Device, need)?;
+    let (base, size) = object::with(|t| -> Result<(usize, usize), CapError> {
+        t.retain(cap.obj, Some(cap.epoch))?;
+        let d = t.device_mut(cap.obj)?;
+        Ok((d.base, d.size))
+    })?;
+    match asp.map_phys(va, base, size, prot, true) {
+        Ok(()) => Ok(ShmMapping { obj: cap.obj, va, len: size }),
+        Err(e) => {
+            unpin(cap.obj);
+            Err(e.into())
+        }
+    }
+}
+
 // ---------- Endpoint (очереди ожидания для синхронного IPC) ----------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -327,6 +466,24 @@ pub fn shm_phys(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize), 
 }
 
 // ---------- диагностика ----------
+
+/// Убрать завершившийся поток из очередей портов (endpoint-очереди чистит
+/// `ipc::thread_exit`, futex — свой модуль).
+pub fn thread_exit(tid: usize) {
+    if tid >= config::MAX_THREADS {
+        return;
+    }
+    // Очереди неиспользуемых портов пусты, поэтому проверять `used` не нужно.
+    object::with(|t| {
+        for p in t.ports.iter_mut() {
+            p.waiter.remove(tid);
+            p.send_waiter.remove(tid);
+        }
+        for n in t.notifs.iter_mut() {
+            n.waiter.remove(tid);
+        }
+    });
+}
 
 /// Сводка по таблице объектов: (живых объектов, максимум).
 pub fn object_stats() -> (usize, usize) {

@@ -201,3 +201,17 @@ pub fn waiters(uaddr: usize) -> usize {
         Err(_) => 0,
     }
 }
+
+/// Убрать завершившийся поток из всех futex-очередей, чтобы при переиспользовании
+/// tid пробуждение не досталось постороннему потоку.
+pub fn thread_exit(tid: usize) {
+    with(|t| {
+        for i in 0..t.slots.len() {
+            if t.slots[i].used {
+                t.slots[i].q.remove(tid);
+                t.clear_if_empty(i);
+            }
+        }
+    });
+}
+

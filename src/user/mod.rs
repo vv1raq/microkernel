@@ -52,6 +52,9 @@ fn spawn_in(pid: u16, mode: u64) -> Result<sched::Tid, isize> {
     let ttbr0 = proc::with(pid, |p| -> SysResult<u64> {
         p.map_anon(code_va, code_len, PROT_READ | PROT_EXEC)?;
         p.map_anon(stack_va, config::USER_STACK_SIZE, PROT_READ | PROT_WRITE)?;
+        // Guard-страница под стеком: переполнение стека упирается в неё,
+        // а не в чужую память.
+        p.create_stack_guard(stack_va)?;
         p.write_user(code_va, code)?;
         p.sync_exec(code_va, code.len());
         Ok(p.ttbr0())

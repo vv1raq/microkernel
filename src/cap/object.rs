@@ -27,6 +27,8 @@ pub enum ObjType {
     Endpoint = 3,
     Port = 4,
     Shm = 5,
+    Notification = 6,
+    Device = 7,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -193,6 +195,35 @@ impl PortState {
     }
 }
 
+/// Notification: битовое множество 64 сигналов + очередь ожидающих.
+/// `signal(bits)` делает `bits |= bits`; `wait(mask)` возвращает и сбрасывает
+/// биты, пересекающиеся с `mask`.
+#[derive(Clone, Copy)]
+pub struct NotificationState {
+    used: bool,
+    pub bits: u64,
+    pub waiter: WaitQueue,
+}
+
+impl NotificationState {
+    const NEW: NotificationState = NotificationState { used: false, bits: 0, waiter: WaitQueue::NEW };
+}
+
+/// Device: MMIO-регион и (опционально) аппаратное прерывание.
+/// Capability на устройство даёт EL0-драйверу право замапить MMIO и получать IRQ.
+#[derive(Clone, Copy)]
+pub struct DeviceState {
+    used: bool,
+    pub base: usize,
+    pub size: usize,
+    /// INTID (0 — нет прерывания).
+    pub irq: u32,
+}
+
+impl DeviceState {
+    const NEW: DeviceState = DeviceState { used: false, base: 0, size: 0, irq: 0 };
+}
+
 /// Shm: непрерывный физический регион. `pins` — число активных отображений.
 #[derive(Clone, Copy)]
 pub struct ShmState {
@@ -238,6 +269,8 @@ pub struct ObjTable {
     pub(super) eps: [EndpointState; config::MAX_ENDPOINTS],
     pub(super) ports: [PortState; config::MAX_PORTS],
     pub(super) shms: [ShmState; config::MAX_SHM_REGIONS],
+    pub(super) notifs: [NotificationState; config::MAX_NOTIFICATIONS],
+    pub(super) devices: [DeviceState; config::MAX_DEVICES],
     /// IPC-состояние потоков (индекс — tid).
     pub(super) ipc: [ThreadIpc; config::MAX_THREADS],
     live: usize,
@@ -263,6 +296,8 @@ impl ObjTable {
             eps: [EndpointState::NEW; config::MAX_ENDPOINTS],
             ports: [PortState::NEW; config::MAX_PORTS],
             shms: [ShmState::NEW; config::MAX_SHM_REGIONS],
+            notifs: [NotificationState::NEW; config::MAX_NOTIFICATIONS],
+            devices: [DeviceState::NEW; config::MAX_DEVICES],
             ipc: [ThreadIpc::NEW; config::MAX_THREADS],
             live: 0,
         }
@@ -306,6 +341,16 @@ impl ObjTable {
         Ok(&mut self.shms[d])
     }
 
+    pub fn notif_mut(&mut self, r: ObjRef) -> Result<&mut NotificationState, CapError> {
+        let d = self.typed(r, ObjType::Notification)?;
+        Ok(&mut self.notifs[d])
+    }
+
+    pub fn device_mut(&mut self, r: ObjRef) -> Result<&mut DeviceState, CapError> {
+        let d = self.typed(r, ObjType::Device)?;
+        Ok(&mut self.devices[d])
+    }
+
     /// Создать объект (refs = 0). Для Shm: `a` = физический адрес, `b` = число
     /// страниц; для Process/Thread: `a` = идентификатор.
     fn alloc(&mut self, ty: ObjType, a: usize, b: usize) -> Result<ObjRef, CapError> {
@@ -329,6 +374,17 @@ impl ObjTable {
             ObjType::Shm => {
                 let i = self.shms.iter().position(|s| !s.used).ok_or(CapError::NoObjects)?;
                 self.shms[i] = ShmState { used: true, base: a, pages: b, pins: 0 };
+                i
+            }
+            ObjType::Notification => {
+                let i = self.notifs.iter().position(|n| !n.used).ok_or(CapError::NoObjects)?;
+                self.notifs[i] = NotificationState::NEW;
+                self.notifs[i].used = true;
+                i
+            }
+            ObjType::Device => {
+                let i = self.devices.iter().position(|d| !d.used).ok_or(CapError::NoObjects)?;
+                self.devices[i] = DeviceState { used: true, base: a, size: b, irq: 0 };
                 i
             }
             _ => a,
@@ -365,6 +421,14 @@ impl ObjTable {
                 c.free_base = s.base;
                 c.free_pages = s.pages;
                 *s = ShmState::NEW;
+            }
+            ObjType::Notification => {
+                let n = &mut self.notifs[data];
+                n.waiter.drain_into(&mut c.wake, &mut c.nwake);
+                *n = NotificationState::NEW;
+            }
+            ObjType::Device => {
+                self.devices[data] = DeviceState::NEW;
             }
             _ => {}
         }
@@ -472,6 +536,14 @@ pub fn bump_epoch(r: ObjRef) -> Result<u32, CapError> {
         let s = t.slot_mut(r)?;
         s.epoch = s.epoch.wrapping_add(1);
         Ok(s.epoch)
+    })
+}
+
+/// Сведения об объекте для `cap_info`: (тип, данные/id, ссылки, эпоха).
+pub fn describe(r: ObjRef) -> Option<(ObjType, u64, u32, u32)> {
+    with(|t| {
+        let s = t.slot(r).ok()?;
+        Some((s.ty, s.data as u64, s.refs, s.epoch))
     })
 }
 

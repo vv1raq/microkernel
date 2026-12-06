@@ -174,6 +174,21 @@ pub fn map_block_2m(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), Ma
     Ok(())
 }
 
+/// Изменить атрибуты уже отображённой страницы, сохранив физический адрес.
+/// Возвращает прежний дескриптор или `None`, если страница не отображена.
+/// TLB сбрасывает вызывающий.
+pub fn set_attr(l0: usize, va: usize, attr: u64) -> Option<u64> {
+    let t3 = walk_to_l3(l0, va, false).ok()?;
+    let i = idx(va, 3);
+    let e = rd(t3, i);
+    if e & 3 != 3 {
+        return None;
+    }
+    wr(t3, i, (e & ADDR_MASK) | attr | PTE_PAGE);
+    dsb_ishst();
+    Some(e)
+}
+
 /// Снять отображение страницы; возвращает прежний дескриптор.
 /// TLB сбрасывает вызывающий.
 pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {

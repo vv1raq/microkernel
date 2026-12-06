@@ -29,6 +29,9 @@ pub extern "C" fn irq_dispatch(_frame: &mut TrapFrame) {
     } else if intid == config::IPI_RESCHED {
         gic::eoi(iar);
         sched::preempt_check();
+    } else if crate::drivers::irq_route::deliver(intid) {
+        // IRQ принадлежит EL0-драйверу: уже замаскирован и поток разбужен.
+        gic::eoi(iar);
     } else {
         let h = HANDLERS.get(intid as usize).map_or(0, |a| a.load(Ordering::Acquire));
         if h != 0 {
