@@ -411,6 +411,8 @@ impl Smmu {
     fn apply_actlr(&self, cb: usize, sid: u32) {
         if let Some(v) = self.actlr_for(sid) {
             write32(self.cb_page(cb), CB_ACTLR, v);
+            // Flush stale entries after changing ACTLR, as the stock driver does.
+            self.tlbi_all(cb);
         }
     }
 
