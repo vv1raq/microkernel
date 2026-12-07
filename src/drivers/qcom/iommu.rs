@@ -1160,6 +1160,10 @@ pub fn attach_stage2_on(index: usize, sid: u32, vmid: u16) -> Option<Context> {
     let pgd = alloc_table()?;
     smmu.init_context_s2(cb, pgd, vmid);
     smmu.program_stream(smr, sid, cb);
+    if let Some(actlr) = smmu.actlr_for(sid) {
+        write32(smmu.cb_page(cb), CB_ACTLR, actlr);
+        smmu.tlbi_vmid(vmid);
+    }
     let ctx = Context {
         smmu: index as u8,
         sid,
