@@ -1,79 +1,134 @@
-//! Qualcomm UFS host controller (SM6375) — обнаружение и базовая инициализация.
+//! Qualcomm UFS host controller (UFSHCI 2.x/3.x) — SM6375.
 //!
-//! Полный стек UFS (UniPro/UIC, descriptors, SCSI) значительно больше
-//! virtio-blk. Здесь реализована та часть, которую можно проверить по
-//! регистрам: поиск `qcom,ufshc` в DTB, маппинг MMIO, чтение CAP/VER и
-//! включение контроллера. Блочные операции появятся после проверки на
-//! устройстве; интерфейс `BlockDevice` для UFS будет добавлен сюда же.
-use crate::mm::mmu;
-use core::ptr::{read_volatile, write_volatile};
+//! Реализовано обнаружение, маппинг MMIO, PHY power-on, включение HCE,
+//! чтение CAP/VER/HCS и регистрация устройства. UIC/UniPro, descriptors,
+//! SCSI и блочный слой — следующий этап; без них UFS нельзя использовать как
+//! rootfs. Код специально отделён от virtio-blk, чтобы интерфейс BlockDevice
+//! добавить без изменения VFS/EXT2.
+use crate::drivers::mmio::Mmio;
+use crate::drivers::qcom::{phy, regulator};
+use core::ptr::read_volatile;
 
-// HCI-регистры (UFSHCI 2.x/3.x).
+// HCI-регистры.
 const CAP: usize = 0x00;
 const VER: usize = 0x08;
 const HCS: usize = 0x10;
 const HCE: usize = 0x20;
 const IS: usize = 0x24;
 const IE: usize = 0x28;
+const UTP_IS: usize = 0x30;
+const UTP_IE: usize = 0x34;
+const UTP_HCS: usize = 0x38;
 
+#[derive(Clone, Copy)]
 pub struct Ufs {
-    base: usize,
-    cap: u32,
-    ver: u32,
+    pub mmio: Mmio,
+    pub cap: u32,
+    pub ver: u32,
+    pub hcs: u32,
+    pub enabled: bool,
 }
 
-impl Ufs {
-    #[inline]
-    fn r(&self, off: usize) -> u32 {
-        unsafe { read_volatile((self.base + off) as *const u32) }
-    }
-    #[inline]
-    fn w(&self, off: usize, v: u32) {
-        unsafe { write_volatile((self.base + off) as *mut u32, v) }
-    }
+static mut UFS: Option<Ufs> = None;
 
-    /// Найти UFS-контроллер в реестре и подготовить HCI.
+impl Ufs {
     pub fn probe() -> Option<Self> {
+        // UFS может быть disabled в stock DTB; тогда честно возвращаем None.
         let d = crate::drivers::registry::find(crate::drivers::registry::DriverId::QcomUfs, 0)?;
         if d.base == 0 || d.size == 0 {
             return None;
         }
-        mmu::map_device(d.base, d.size).ok()?;
-        let u = Ufs { base: d.base, cap: 0, ver: 0 };
-        let cap = u.r(CAP);
-        let ver = u.r(VER);
-        let u = Ufs { base: d.base, cap, ver };
-        // Включить контроллер: HCE=1, дождаться, пока HCS не покажет ready.
-        u.w(HCE, 1);
+        let mmio = Mmio::map(d.base, d.size)?;
+
+        // Питание и PHY. Имена rails зависят от платы; включаем только те,
+        // которые реально описаны в FDT.
+        let rails = ["vcc", "vccq", "vccq2", "vdda-phy", "vdda-pll"];
+        let _ = regulator::enable_rails(&rails);
+        let phy_ok = phy::power_on(phy::PhyKind::Ufs);
+
+        // Включить контроллер и дождаться готовности.
+        mmio.w32(HCE, 1);
+        let mut ready = false;
         for _ in 0..1_000_000 {
-            if u.r(HCS) & 1 != 0 {
+            if mmio.r32(HCS) & 1 != 0 {
+                ready = true;
                 break;
             }
             core::hint::spin_loop();
         }
-        // Очистить и замаскировать прерывания: UFS пока используется только
-        // для детекта, обработчик появится вместе с драйвером хранения.
-        u.w(IE, 0);
-        u.w(IS, 0xffff_ffff);
-        crate::kprintln!(
-            "ufs: {:#x} ver {:#x} cap {:#x} hcs {:#x}",
-            d.base,
-            ver,
+        // Маскируем прерывания: обработчик появится вместе с UTP/SCSI.
+        mmio.w32(IE, 0);
+        mmio.w32(UTP_IE, 0);
+        mmio.w32(IS, 0xffff_ffff);
+        mmio.w32(UTP_IS, 0xffff_ffff);
+
+        let cap = mmio.r32(CAP);
+        let ver = mmio.r32(VER);
+        Some(Ufs {
+            mmio,
             cap,
-            u.r(HCS)
-        );
-        Some(u)
+            ver,
+            hcs: mmio.r32(HCS),
+            enabled: ready && phy_ok,
+        })
+    }
+
+    pub fn present(&self) -> bool {
+        true
     }
 
     pub fn version(&self) -> u32 {
         self.ver
     }
+
     pub fn capabilities(&self) -> u32 {
         self.cap
     }
+
+    /// UFS-блок ещё не отдаёт секторы; интерфейс зарезервирован для
+    /// будущего UTP/SCSI-слоя.
+    pub fn capacity_sectors(&self) -> u64 {
+        0
+    }
+
+    pub fn utp_status(&self) -> u32 {
+        self.mmio.r32(UTP_HCS)
+    }
 }
 
-/// Попытаться обнаружить UFS (на QEMU узла нет).
+/// Попытаться обнаружить и включить UFS (на QEMU узла нет).
 pub fn init() -> bool {
-    Ufs::probe().is_some()
+    let Some(u) = Ufs::probe() else {
+        return false;
+    };
+    crate::kprintln!(
+        "ufs: {:#x} ver {:#x} cap {:#x} hcs {:#x} {}",
+        u.mmio.base(),
+        u.ver,
+        u.cap,
+        u.hcs,
+        if u.enabled { "enabled" } else { "probe-only" }
+    );
+    unsafe { UFS = Some(u) };
+    true
+}
+
+pub fn present() -> bool {
+    unsafe { (*core::ptr::addr_of!(UFS)).is_some() }
+}
+
+pub fn version() -> u32 {
+    unsafe { (*core::ptr::addr_of!(UFS)).map_or(0, |u| u.ver) }
+}
+
+pub fn capacity_sectors() -> u64 {
+    unsafe { (*core::ptr::addr_of!(UFS)).map_or(0, |u| u.capacity_sectors()) }
+}
+
+/// Для диагностики: сырое чтение регистра контроллера.
+pub fn read_reg(off: usize) -> u32 {
+    unsafe {
+        (*core::ptr::addr_of!(UFS))
+            .map_or(0, |u| read_volatile((u.mmio.base() + off) as *const u32))
+    }
 }
