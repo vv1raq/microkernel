@@ -515,6 +515,10 @@ pub fn tick() {
     let mut woke = false;
     if cpu.id == smp::boot_cpu() {
         s.ticks += 1;
+        // Watchdog не должен перезагрузить устройство, пока ядро работает.
+        if s.ticks % crate::drivers::watchdog::qcom::KICK_PERIOD_TICKS == 0 {
+            crate::drivers::watchdog::qcom::kick();
+        }
         let now = s.ticks;
         for i in config::MAX_CPUS..config::MAX_THREADS {
             let t = &s.threads[i];
