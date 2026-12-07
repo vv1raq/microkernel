@@ -152,6 +152,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         gic::enable_spi(irq, config::GIC_DEFAULT_PRIORITY, sched::smp::cpu_mpidr(cpu));
         kprintln!("UART RX ready on IRQ {}", irq);
     }
+    if let Some(irq) = drivers::qcom::iommu::init_irqs() {
+        kprintln!("iommu: fault IRQ {}", irq);
+    }
     sched::init_cpu_idle(cpu, 0);
     kprintln!("GICv3 up, timer IRQ {}, {} CPUs described", timer::irq(), sched::smp::cpu_count());
 

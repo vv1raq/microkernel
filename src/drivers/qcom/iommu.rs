@@ -11,6 +11,7 @@ use crate::fdt::Fdt;
 use crate::mm::pmm;
 use crate::sync::SpinLock;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SmmuKind {
@@ -20,13 +21,31 @@ pub enum SmmuKind {
 }
 
 #[derive(Clone, Copy)]
+pub struct Features {
+    pub stage1: bool,
+    pub stage2: bool,
+    pub nested: bool,
+    pub stream_match: bool,
+    pub coherent_walk: bool,
+    pub vmid16: bool,
+    pub aarch64_4k: bool,
+    pub num_smr: usize,
+    pub num_cb: usize,
+    pub ias: u8,
+    pub oas: u8,
+}
+
+#[derive(Clone, Copy)]
 pub struct Smmu {
     pub kind: SmmuKind,
     pub mmio: Mmio,
     pub idr0: u32,
     pub idr1: u32,
+    pub idr2: u32,
     pub node: &'static str,
     pub skip_init: bool,
+    pub irq: u32,
+    pub features: Features,
 }
 
 const MAX: usize = 8;
@@ -75,8 +94,17 @@ const ID1_PAGESIZE: u32 = 1 << 31;
 
 const LPAE_TABLE: u64 = 0x3;
 const LPAE_PAGE: u64 = 0x3;
-const LPAE_ATTR: u64 = (1 << 10) | (3 << 8) | (1 << 5) | (1 << 2) | LPAE_PAGE;
+const LPAE_BLOCK: u64 = 0x1;
+const LPAE_ATTR_COMMON: u64 = (1 << 10) | (3 << 8) | (1 << 5) | (1 << 2);
+const LPAE_ATTR: u64 = LPAE_ATTR_COMMON | LPAE_PAGE;
+const LPAE_ATTR_BLOCK: u64 = LPAE_ATTR_COMMON | LPAE_BLOCK;
 const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+const L1_BLOCK: usize = 1 << 30;
+const L2_BLOCK: usize = 1 << 21;
+
+static FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT: AtomicU32 = AtomicU32::new(0);
+static IRQ_ARMED: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 pub struct Context {
@@ -90,6 +118,22 @@ pub struct Context {
 const EMPTY_CTX: Option<Context> = None;
 static CONTEXTS: SpinLock<[Option<Context>; 8]> = SpinLock::new([EMPTY_CTX; 8]);
 static DISPLAY_CTX: SpinLock<Option<Context>> = SpinLock::new(None);
+
+fn decode_features(id0: u32, id1: u32, id2: u32) -> Features {
+    Features {
+        stage1: id0 & (1 << 30) != 0,
+        stage2: id0 & (1 << 29) != 0,
+        nested: id0 & (1 << 28) != 0,
+        stream_match: id0 & (1 << 27) != 0,
+        coherent_walk: id0 & (1 << 26) != 0,
+        vmid16: id2 & (1 << 15) != 0,
+        aarch64_4k: id2 & (1 << 12) != 0,
+        num_smr: (id0 & 0xff) as usize,
+        num_cb: (id1 & 0xff) as usize,
+        ias: (id2 & 0xf) as u8,
+        oas: ((id2 >> 4) & 0xf) as u8,
+    }
+}
 
 fn table_ptr(pa: usize) -> *mut u64 {
     pa as *mut u64
@@ -250,6 +294,22 @@ fn walk_create(pgd: usize, iova: usize) -> Option<*mut u64> {
     let e1 = unsafe { read_volatile(l1.add(i1)) };
     let l2 = if e1 & 3 == LPAE_TABLE {
         table_ptr((e1 & ADDR_MASK) as usize)
+    } else if e1 & 3 == LPAE_BLOCK {
+        // Split a 1 GiB block into 512 2 MiB blocks.
+        let t = alloc_table()?;
+        let base = e1 & ADDR_MASK;
+        for k in 0..512 {
+            unsafe {
+                write_volatile(
+                    (t as *mut u64).add(k),
+                    base + (k as u64) * L2_BLOCK as u64 | LPAE_ATTR_BLOCK,
+                )
+            };
+        }
+        unsafe { write_volatile(l1.add(i1), t as u64 | LPAE_TABLE) };
+        clean_table(t);
+        clean_table(pgd);
+        table_ptr(t)
     } else if e1 == 0 {
         let t = alloc_table()?;
         unsafe { write_volatile(l1.add(i1), t as u64 | LPAE_TABLE) };
@@ -294,6 +354,39 @@ fn map_page(pgd: usize, iova: usize, pa: usize) -> bool {
     }
     unsafe { write_volatile(l3.add(i3), (pa as u64 & ADDR_MASK) | LPAE_ATTR) };
     clean_table(l3 as usize);
+    true
+}
+
+fn map_block(pgd: usize, iova: usize, pa: usize, level: usize) -> bool {
+    if level == 1 {
+        let l1 = table_ptr(pgd);
+        let i1 = (iova >> 30) & 0x1ff;
+        if unsafe { read_volatile(l1.add(i1)) } != 0 {
+            return false;
+        }
+        unsafe { write_volatile(l1.add(i1), (pa as u64 & ADDR_MASK) | LPAE_ATTR_BLOCK) };
+        clean_table(pgd);
+        return true;
+    }
+    let l1 = table_ptr(pgd);
+    let i1 = (iova >> 30) & 0x1ff;
+    let e1 = unsafe { read_volatile(l1.add(i1)) };
+    let l2 = if e1 & 3 == LPAE_TABLE {
+        table_ptr((e1 & ADDR_MASK) as usize)
+    } else if e1 == 0 {
+        let Some(t) = alloc_table() else { return false };
+        unsafe { write_volatile(l1.add(i1), t as u64 | LPAE_TABLE) };
+        clean_table(pgd);
+        table_ptr(t)
+    } else {
+        return false;
+    };
+    let i2 = (iova >> 21) & 0x1ff;
+    if unsafe { read_volatile(l2.add(i2)) } != 0 {
+        return false;
+    }
+    unsafe { write_volatile(l2.add(i2), (pa as u64 & ADDR_MASK) | LPAE_ATTR_BLOCK) };
+    clean_table(l2 as usize);
     true
 }
 
@@ -381,23 +474,70 @@ pub fn attach(sid: u32, asid: u16) -> Option<Context> {
     Some(ctx)
 }
 
+fn unmap_any(pgd: usize, iova: usize) -> bool {
+    let l1 = table_ptr(pgd);
+    let (i1, i2, i3) = ((iova >> 30) & 0x1ff, (iova >> 21) & 0x1ff, (iova >> 12) & 0x1ff);
+    let e1 = unsafe { read_volatile(l1.add(i1)) };
+    if e1 & 3 == LPAE_BLOCK {
+        unsafe { write_volatile(l1.add(i1), 0) };
+        clean_table(pgd);
+        return true;
+    }
+    if e1 & 3 != LPAE_TABLE {
+        return false;
+    }
+    let l2 = table_ptr((e1 & ADDR_MASK) as usize);
+    let e2 = unsafe { read_volatile(l2.add(i2)) };
+    if e2 & 3 == LPAE_BLOCK {
+        unsafe { write_volatile(l2.add(i2), 0) };
+        clean_table(l2 as usize);
+        return true;
+    }
+    if e2 & 3 != LPAE_TABLE {
+        return false;
+    }
+    let l3 = table_ptr((e2 & ADDR_MASK) as usize);
+    let e3 = unsafe { read_volatile(l3.add(i3)) };
+    if e3 == 0 {
+        return false;
+    }
+    unsafe { write_volatile(l3.add(i3), 0) };
+    clean_table(l3 as usize);
+    true
+}
+
 pub fn map(ctx: &Context, iova: usize, pa: usize, len: usize) -> bool {
     if iova & 0xfff != 0 || pa & 0xfff != 0 || len == 0 || len & 0xfff != 0 {
         return false;
     }
     let _g = MAP_LOCK.lock();
-    for off in (0..len).step_by(4096) {
-        if !map_page(ctx.pgd, iova + off, pa + off) {
+    let mut off = 0usize;
+    while off < len {
+        let (i, p) = (iova + off, pa + off);
+        let rem = len - off;
+        let ok = if i & (L1_BLOCK - 1) == 0 && p & (L1_BLOCK - 1) == 0 && rem >= L1_BLOCK {
+            map_block(ctx.pgd, i, p, 1)
+        } else if i & (L2_BLOCK - 1) == 0 && p & (L2_BLOCK - 1) == 0 && rem >= L2_BLOCK {
+            map_block(ctx.pgd, i, p, 2)
+        } else {
+            map_page(ctx.pgd, i, p)
+        };
+        if !ok {
             for undo in (0..off).step_by(4096) {
-                let _ = unmap_page(ctx.pgd, iova + undo);
+                let _ = unmap_any(ctx.pgd, iova + undo);
             }
             return false;
         }
+        off += if i & (L1_BLOCK - 1) == 0 && p & (L1_BLOCK - 1) == 0 && rem >= L1_BLOCK {
+            L1_BLOCK
+        } else if i & (L2_BLOCK - 1) == 0 && p & (L2_BLOCK - 1) == 0 && rem >= L2_BLOCK {
+            L2_BLOCK
+        } else {
+            4096
+        };
     }
     if let Some(smmu) = SMMUS.lock().iter().flatten().copied().next() {
-        for off in (0..len).step_by(4096) {
-            smmu.tlbi_iova(ctx.cb, iova + off);
-        }
+        smmu.tlbi_all(ctx.cb);
     }
     true
 }
@@ -409,7 +549,7 @@ pub fn unmap(ctx: &Context, iova: usize, len: usize) -> bool {
     let _g = MAP_LOCK.lock();
     let mut ok = true;
     for off in (0..len).step_by(4096) {
-        ok &= unmap_page(ctx.pgd, iova + off);
+        ok &= unmap_any(ctx.pgd, iova + off);
     }
     if let Some(smmu) = SMMUS.lock().iter().flatten().copied().next() {
         smmu.tlbi_all(ctx.cb);
@@ -481,8 +621,11 @@ pub fn probe(fdt: &Fdt) -> usize {
             if let Some(mmio) = Mmio::map(base as usize, size as usize) {
                 let idr0 = mmio.r32(GR0_ID0);
                 let idr1 = mmio.r32(GR0_ID1);
+                let idr2 = mmio.r32(0x28);
                 let skip_init = node.prop("qcom,skip-init").is_some();
-                let s = Smmu { kind, mmio, idr0, idr1, node: node.name, skip_init };
+                let irq = node.prop("interrupts").and_then(Fdt::interrupts_first).unwrap_or(0);
+                let features = decode_features(idr0, idr1, idr2);
+                let s = Smmu { kind, mmio, idr0, idr1, idr2, node: node.name, skip_init, irq, features };
                 if !skip_init {
                     s.reset();
                 }
@@ -512,4 +655,40 @@ pub fn display_fault() -> Option<(u32, u32, u32)> {
     let ctx = (*DISPLAY_CTX.lock())?;
     let smmu = SMMUS.lock().iter().flatten().copied().next()?;
     smmu.fault_status(ctx.cb)
+}
+
+fn fault_irq() {
+    let Some(smmu) = first() else {
+        return;
+    };
+    let mut last = smmu.global_fault().unwrap_or(0);
+    let ncb = smmu.features.num_cb.min(16);
+    for cb in 0..ncb {
+        if let Some((fsr, _far, _fsynr)) = smmu.fault_status(cb) {
+            last = fsr;
+        }
+    }
+    if last != 0 {
+        LAST_FAULT.store(last, Ordering::Relaxed);
+        FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Register the global SMMU fault IRQ with the GIC. Call after GIC init.
+pub fn init_irqs() -> Option<u32> {
+    let s = first()?;
+    if s.irq == 0 || IRQ_ARMED.swap(1, Ordering::AcqRel) != 0 {
+        return None;
+    }
+    crate::arch::aarch64::irq::register(s.irq, fault_irq);
+    crate::drivers::gic::enable_spi(
+        s.irq,
+        crate::config::GIC_DEFAULT_PRIORITY,
+        crate::sched::smp::cpu_mpidr(crate::sched::smp::boot_cpu()),
+    );
+    Some(s.irq)
+}
+
+pub fn fault_stats() -> (u64, u32) {
+    (FAULT_COUNT.load(Ordering::Relaxed), LAST_FAULT.load(Ordering::Relaxed))
 }

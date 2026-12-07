@@ -16,7 +16,7 @@ were read and the resources were registered; a full stack is marked separately.
 | GPI DMA | `qcom/dma.rs` | probe |
 | PHY (UFS/USB/DSI) | `qcom/phy.rs` | probe + power_on/off |
 | NVMEM qfprom | `qcom/nvmem.rs` | probe + fuse read |
-| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: probe/reset, SMR/S2CR, context banks, 3-level LPAE map/unmap, IOVA scan, TLB invalidate, fault status, display SID 0x820 and DSI command buffer mapping |
+| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: ID0-ID2 feature decode, probe/reset, SMR/S2CR, all context banks, 4K/2M/1G LPAE map/unmap with block splitting, IOVA scan, TLB invalidate, global fault IRQ, display SID 0x820 and DSI command buffer mapping |
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |
