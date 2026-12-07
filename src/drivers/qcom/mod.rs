@@ -6,9 +6,11 @@
 //! GENI, USB, MDSS и т.д.
 
 pub mod clock;
+pub mod cpufreq;
 pub mod display;
 pub mod dma;
 pub mod geni_bus;
+pub mod idle;
 pub mod iommu;
 pub mod mailbox;
 pub mod nvmem;
@@ -18,6 +20,7 @@ pub mod regulator;
 pub mod remoteproc;
 pub mod reset;
 pub mod spmi;
+pub mod thermal;
 pub mod touch;
 pub mod usb;
 
@@ -44,5 +47,8 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += touch::probe(fdt);
     n += display::probe(fdt);
     n += usb::probe(fdt);
+    n += thermal::probe(fdt);
+    n += cpufreq::probe(fdt);
+    n += idle::probe(fdt);
     n
 }
