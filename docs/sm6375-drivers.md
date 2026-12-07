@@ -30,7 +30,7 @@ were read and the resources were registered; a full stack is marked separately.
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
 | UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, GCC branch clocks/GDSC/reset, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE, retries/recovery, ICE capability probe, EXT2 block backend |
 | GPT/rootfs | `drivers/block`, `tools/mkrootfs.sh` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition, `make rootfs` image build |
-| Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (if present) |
+| Display MDSS/DSI/panel | `qcom/display.rs` | dispcc branches/GDSC/reset, panel AVDD and panel info, MDSS/DSI PHY revision; simplefb; full SDE modeset not yet |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
 | EPSS cpufreq | `qcom/cpufreq.rs` | probe |
