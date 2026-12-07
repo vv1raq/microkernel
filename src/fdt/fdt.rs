@@ -376,6 +376,13 @@ impl Fdt {
         r
     }
 
+    /// Первый INTID из сырого свойства `interrupts` GIC-формата.
+    pub fn interrupts_first(p: &[u8]) -> Option<u32> {
+        let t = be32(p, 0)?;
+        let num = be32(p, 4)?;
+        Some(if t == 1 { 16 + num } else { 32 + num })
+    }
+
     /// Первый INTID из `interrupts` узла с заданным compatible.
     /// Формат GIC: `<type number flags>`, type 0 = SPI (INTID 32+n),
     /// type 1 = PPI (INTID 16+n).

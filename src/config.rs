@@ -67,7 +67,8 @@ pub const FUTEX_SLOTS: usize = 64;
 
 // ---- Драйверы (этап 5) ----
 pub const MAX_DRIVERS: usize = 16;
-pub const MAX_DEVICES: usize = 32;
+/// QEMU virt описывает 32 virtio-mmio узла плюс UART/GIC/timer и т.д.
+pub const MAX_DEVICES: usize = 64;
 
 // ---- Файловая система (этап 5) ----
 pub const FS_MAX_NAME_LEN: usize = 255;

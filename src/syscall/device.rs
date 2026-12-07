@@ -40,6 +40,13 @@ pub fn device_create(base: u64, size: u64, irq: u64) -> SysResult<isize> {
         }
         a += PAGE_SIZE;
     }
+    // Если реестр FDT заполнен, MMIO-окно должно принадлежать известному
+    // устройству из DTB. Это не даёт процессу выдать capability на
+    // произвольный MMIO (например, на GIC или регистры питания).
+    let (_, devices) = crate::drivers::registry::counts();
+    if devices != 0 && !crate::drivers::registry::contains_range(base, size) {
+        return Err(abi::EPERM);
+    }
     let h = proc::with_sys(pid, |p| {
         p.create_device(base, size, irq as u32, Rights::ALL)
     })?;

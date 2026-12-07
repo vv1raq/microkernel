@@ -43,6 +43,12 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         }
         Err(e) => panic!("memory init failed: {}", e),
     }
+    // Реестр устройств: FDT-узлы сопоставляются с встроенными драйверами.
+    // Он же служит allow-list для device_create.
+    let ndev = drivers::registry::discover(fdt.as_ref());
+    let (ndrv, _) = drivers::registry::counts();
+    kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
+
     // Watchdog APPS на реальном SM6375 перезагружает устройство, если его не
     // отключить/не кормить. На QEMU virt узла нет — вызов безопасен.
     drivers::watchdog::qcom::init(fdt.as_ref());
