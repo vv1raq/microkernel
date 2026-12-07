@@ -14,7 +14,7 @@ EL0, запуск возможен и на EL2 (virtualization=on).
    identity-таблицы ядра, W^X, включение MMU.
 4. `drivers::registry::discover`: FDT-узлы → встроенные драйверы
    (console, GIC, timer, watchdog, virtio-mmio, UFS).
-5. Watchdog APPS, virtio-blk, MKFS, GICv3, таймер, SMP (`PSCI CPU_ON`),
+5. Watchdog APPS, virtio-blk, EXT2, GICv3, таймер, SMP (`PSCI CPU_ON`),
    планировщик и самотесты; затем EL0 init/shell.
 
 ## Память
@@ -65,8 +65,10 @@ EL0, запуск возможен и на EL2 (virtualization=on).
 * UART: PL011 и GENI, TX/RX, IRQ + polling, кольцевой буфер ввода.
 * Watchdog: `qcom,msm-watchdog`; выключение, иначе периодический `WDT_RST`.
 * Блоки: virtio-mmio (legacy/modern split virtqueue, polling) и probe UFS HCI.
-* ФС MKFS: superblock + 64 inode + по 4 KiB данных на файл, плоский корень.
-  Без диска работает как ramfs; с virtio-blk сохраняется между загрузками.
+* ФС EXT2 (rev 1): суперблок, group descriptor, block/inode bitmap, inode
+  table, direct + single-indirect блоки, плоский корень. Монтирует существующий
+  EXT2 (`e2fsprogs`-совместимый) или форматирует пустой носитель. Без диска
+  работает как ramfs; с virtio-blk сохраняется между загрузками.
 * VFS: fd-таблица на процесс, `open/read/write/close/stat/lseek/unlink/readdir`,
   спецфайлы `/dev/*`.
 

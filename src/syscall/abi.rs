@@ -166,7 +166,7 @@ pub const SYS_SIGNAL: u64 = 130;
 pub const SYS_SIGRETURN: u64 = 131;
 /// `unlink(path) -> 0`
 pub const SYS_UNLINK: u64 = 132;
-/// `readdir(index, name_va, len) -> name_len | 0` — имя файла в корне MKFS.
+/// `readdir(index, name_va, len) -> name_len | 0` — имя файла в корне EXT2.
 pub const SYS_READDIR: u64 = 133;
 
 pub const SIGHUP: u32 = 1;

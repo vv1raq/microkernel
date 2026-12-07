@@ -44,7 +44,7 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 - FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375, TX + RX by
   IRQ (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
 - Qualcomm APPS watchdog driver (disables or feeds `qcom,msm-watchdog`)
-- FDT device/driver registry, virtio-mmio block device, simple MKFS filesystem
+- FDT device/driver registry, virtio-mmio block device, EXT2-compatible filesystem
   and an EL0 shell (`ls`, `cat`, `write`, `rm`, `echo`)
 - PMM page refcounts and double-free detection, per-process quotas, priority
   aging, per-ASID page-table locks, PAN and kernel stack guard pages
@@ -81,7 +81,7 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 make build      # build the kernel
 make run        # run in QEMU
 make run-el2    # run at EL2 (virtualization)
-make run-disk   # QEMU with a virtio-blk disk and MKFS
+make run-disk   # QEMU with a virtio-blk disk and EXT2
 make bootimg    # pack kernel.bin into an Android boot.img (SM6375)
 make clean      # clean build artifacts
 ```

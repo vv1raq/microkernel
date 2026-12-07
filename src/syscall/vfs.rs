@@ -367,7 +367,7 @@ fn parse_open_flags(flags: u32) -> SysResult<OpenFlags> {
     Ok(base)
 }
 
-/// Открыть файл по пути. Спецфайлы — `/dev/*`, остальное — MKFS (плоские
+/// Открыть файл по пути. Спецфайлы — `/dev/*`, остальное — EXT2 (плоские
 /// имена в корне, подкаталоги пока не поддерживаются).
 fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
     let oflags = parse_open_flags(flags)?;

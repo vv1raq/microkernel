@@ -27,7 +27,11 @@ make run-el2    # EL2 (virtualization=on)
 make run-disk QEMU_DISK=disk.img QEMU_DISK_SZ=16M
 ```
 
-Первый запуск форматирует MKFS; повторный монтирует существующую ФС.
+Первый запуск форматирует EXT2; повторный монтирует существующую ФС.
+Совместимость проверяется на хосте:
+`e2fsck -fn disk.img` и `debugfs -R 'ls -l /' disk.img`.
+Можно смонтировать образ, созданный `mke2fs -t ext2` (в том числе 1 KiB
+block size).
 `make run-disk` создаёт пустой образ при необходимости. Проверка через shell:
 
 ```
