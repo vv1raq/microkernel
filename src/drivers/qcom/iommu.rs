@@ -155,6 +155,12 @@ const PAR_FAULT: u64 = 1;
 const TCR2_SEP_UPSTREAM: u32 = 0x7 << 15;
 const TCR2_AS: u32 = 1 << 4;
 
+/// Mapping permissions.
+pub const PROT_READ: u32 = 1 << 0;
+pub const PROT_WRITE: u32 = 1 << 1;
+/// Use Device memory attributes instead of Normal WB (for MMIO).
+pub const PROT_DEVICE: u32 = 1 << 2;
+
 static FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_FAULT: AtomicU32 = AtomicU32::new(0);
 static LAST_FAR: AtomicU32 = AtomicU32::new(0);
@@ -302,14 +308,25 @@ fn write64(pa: usize, off: usize, v: u64) {
 /// Stage-1 uses AttrIndx=1, which MAIR0 maps to Normal WB. Stage-2 has no
 /// MAIR: the 4-bit MemAttr field is encoded directly, so use OIWB (0xf) and
 /// read/write access permissions.
-fn attrs(stage2: bool, level: u8) -> u64 {
+fn attrs(stage2: bool, level: u8, prot: u32) -> u64 {
     let ty = if level == 3 { LPAE_PAGE } else { LPAE_BLOCK };
     if stage2 {
-        (1 << 10) | (3 << 8) | (3 << 6) | (0xf << 2) | ty
+        // S2AP[1:0]: 0b01 read-only, 0b11 read/write.
+        let mut ap = 0;
+        if prot & PROT_READ != 0 {
+            ap |= 1 << 6;
+        }
+        if prot & PROT_WRITE != 0 {
+            ap |= 2 << 6;
+        }
+        let mem = if prot & PROT_DEVICE != 0 { 1 << 2 } else { 0xf << 2 };
+        (1 << 10) | (3 << 8) | ap | mem | ty
     } else {
         // Like Linux arm-smmu, leave NS=0: the context itself carries the
         // security state, so PTEs for a non-secure context do not set it.
-        (1 << 10) | (3 << 8) | (1 << 2) | ty
+        let attr = if prot & PROT_DEVICE != 0 { 0 } else { 1 };
+        let ro = if prot & PROT_WRITE == 0 { 1 << 7 } else { 0 };
+        (1 << 10) | (3 << 8) | ro | (attr << 2) | ty
     }
 }
 
@@ -627,7 +644,7 @@ impl Smmu {
 }
 
 /// Walk from `start` to `target`, allocating or splitting tables as needed.
-fn walk_to_level(pgd: usize, iova: usize, start: u8, target: u8, stage2: bool) -> Option<usize> {
+fn walk_to_level(pgd: usize, iova: usize, start: u8, target: u8) -> Option<usize> {
     let mut table = pgd;
     let mut lvl = start;
     while lvl < target {
@@ -636,12 +653,15 @@ fn walk_to_level(pgd: usize, iova: usize, start: u8, target: u8, stage2: bool) -
         let next = if slot & 3 == LPAE_TABLE {
             (slot & ADDR_MASK) as usize
         } else if slot & 3 == LPAE_BLOCK && lvl > 0 {
-            // Split a larger block into 512 entries of the next level.
+            // Split a larger block into 512 entries of the next level. Keep
+            // the parent's attribute bits (MemAttr/S2AP or AttrIndx/AP/NS);
+            // only the descriptor type changes.
             let t = alloc_table()?;
             let base = slot & ADDR_MASK;
             let child = lvl + 1;
             let step = block_size(child) as u64;
-            let attr = attrs(stage2, child);
+            let child_ty = if child == 3 { LPAE_PAGE } else { LPAE_BLOCK };
+            let attr = (slot & 0xfff & !0x3) | child_ty;
             for k in 0..512 {
                 unsafe {
                     write_volatile(
@@ -668,8 +688,8 @@ fn walk_to_level(pgd: usize, iova: usize, start: u8, target: u8, stage2: bool) -
     Some(table)
 }
 
-fn map_leaf(ctx: &Context, iova: usize, pa: usize, level: u8) -> bool {
-    let Some(table) = walk_to_level(ctx.pgd, iova, ctx.start_level, level, ctx.stage2) else {
+fn map_leaf(ctx: &Context, iova: usize, pa: usize, level: u8, prot: u32) -> bool {
+    let Some(table) = walk_to_level(ctx.pgd, iova, ctx.start_level, level) else {
         return false;
     };
     let idx = index_at(iova, level);
@@ -685,7 +705,7 @@ fn map_leaf(ctx: &Context, iova: usize, pa: usize, level: u8) -> bool {
     if slot != 0 && !leaf {
         return false;
     }
-    let val = (pa as u64 & pa_mask(ctx.oas) & ADDR_MASK) | attrs(ctx.stage2, level);
+    let val = (pa as u64 & pa_mask(ctx.oas) & ADDR_MASK) | attrs(ctx.stage2, level, prot);
     unsafe { write_volatile(table_ptr(table).add(idx), val) };
     clean_table(table);
     true
@@ -708,6 +728,31 @@ fn translate(pgd: usize, iova: usize, start: u8) -> Option<usize> {
         }
         if slot & 3 == LPAE_BLOCK && lvl > 0 {
             return Some(((slot & ADDR_MASK) as usize) | (iova & (block_size(lvl) - 1)));
+        }
+        if slot & 3 == LPAE_TABLE {
+            table = (slot & ADDR_MASK) as usize;
+        } else {
+            return None;
+        }
+        lvl += 1;
+    }
+    None
+}
+
+/// Leaf descriptor for diagnostics/selftests (block or page).
+fn pte_of(pgd: usize, iova: usize, start: u8) -> Option<u64> {
+    let mut table = pgd;
+    let mut lvl = start;
+    while lvl <= 3 {
+        let slot = unsafe { read_volatile(table_ptr(table).add(index_at(iova, lvl))) };
+        if slot == 0 {
+            return None;
+        }
+        if lvl == 3 {
+            return Some(slot);
+        }
+        if slot & 3 == LPAE_BLOCK && lvl > 0 {
+            return Some(slot);
         }
         if slot & 3 == LPAE_TABLE {
             table = (slot & ADDR_MASK) as usize;
@@ -818,6 +863,17 @@ pub fn selftest() -> bool {
     // The next 2 MiB entry is still a block descriptor.
     ok &= unmap(&ctx, block_iova + block_size(2), 4096);
 
+    // Device/read-only attributes: AttrIndx must be 0 and AP[2] set.
+    let dev_iova = 0x5000_0000usize;
+    ok &= map_with_prot(&ctx, dev_iova, 0x5000_0000, 4096, PROT_READ | PROT_DEVICE);
+    if let Some(pte) = pte_of(pgd, dev_iova, 1) {
+        ok &= (pte >> 2) & 0x7 == 0;
+        ok &= pte & (1 << 7) != 0;
+    } else {
+        ok = false;
+    }
+    ok &= unmap(&ctx, dev_iova, 4096);
+
     // 48-bit, 4-level stage-1: force a non-zero level-0 index.
     let Some(pgd48) = alloc_table() else {
         pmm::free_page(pgd);
@@ -861,6 +917,16 @@ pub fn selftest() -> bool {
     ok &= map(&ctx2, iova2, d2, 4096);
     ok &= translate_iova(&ctx2, iova2 + 0x10) == Some(d2 + 0x10);
     ok &= unmap(&ctx2, iova2, 4096);
+    // Stage-2 read-only Device: S2AP=01 and MemAttr=0x1.
+    let iova2_dev = 0x2_0000_0000usize;
+    ok &= map_with_prot(&ctx2, iova2_dev, d2, 4096, PROT_READ | PROT_DEVICE);
+    if let Some(pte) = pte_of(pgd2, iova2_dev, 0) {
+        ok &= (pte >> 6) & 0x3 == 1;
+        ok &= (pte >> 2) & 0xf == 1;
+    } else {
+        ok = false;
+    }
+    ok &= unmap(&ctx2, iova2_dev, 4096);
 
     free_tree(pgd, 1);
     free_tree(pgd48, 0);
@@ -1077,7 +1143,22 @@ pub fn attach_secure(sid: u32, asid: u16) -> Option<Context> {
 }
 
 pub fn map(ctx: &Context, iova: usize, pa: usize, len: usize) -> bool {
+    map_with_prot(ctx, iova, pa, len, PROT_READ | PROT_WRITE)
+}
+
+/// Map with explicit permissions/attributes (`PROT_READ`, `PROT_WRITE`,
+/// `PROT_DEVICE`).
+pub fn map_with_prot(
+    ctx: &Context,
+    iova: usize,
+    pa: usize,
+    len: usize,
+    prot: u32,
+) -> bool {
     if iova & 0xfff != 0 || pa & 0xfff != 0 || len == 0 || len & 0xfff != 0 {
+        return false;
+    }
+    if prot & (PROT_READ | PROT_WRITE) == 0 {
         return false;
     }
     let Some(end) = (iova as u64).checked_add(len as u64) else {
@@ -1105,7 +1186,7 @@ pub fn map(ctx: &Context, iova: usize, pa: usize, len: usize) -> bool {
         } else {
             (3u8, 4096usize)
         };
-        if !map_leaf(ctx, i, p, lvl) {
+        if !map_leaf(ctx, i, p, lvl, prot) {
             for undo in (0..off).step_by(4096) {
                 let _ = unmap_at(ctx.pgd, iova + undo, ctx.start_level);
             }
@@ -1189,6 +1270,10 @@ impl Domain {
 
     pub fn map(&self, iova: usize, pa: usize, len: usize) -> bool {
         map(&self.ctx, iova, pa, len)
+    }
+
+    pub fn map_with_prot(&self, iova: usize, pa: usize, len: usize, prot: u32) -> bool {
+        map_with_prot(&self.ctx, iova, pa, len, prot)
     }
 
     pub fn unmap(&self, iova: usize, len: usize) -> bool {
