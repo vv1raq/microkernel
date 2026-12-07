@@ -7,7 +7,8 @@
 //! Without a block device it uses a 4 MiB RAM disk.
 //!
 //! Limitations: a single group descriptor (up to 32768 blocks of 4 KiB =
-//! 128 MiB), names <=255, max file size ~4 GiB (u32 i_size).
+//! 128 MiB), names <=255, max file size 2 GiB (the LARGE_FILE feature is not
+//! enabled).
 
 use crate::drivers::block;
 use crate::sync::SpinLock;
@@ -24,7 +25,9 @@ const NAME_MAX: usize = 255;
 const DIRECT: usize = 12;
 const INDIRECT_PER_BLOCK: usize = BS / 4;
 const DOUBLE_BLOCKS: usize = INDIRECT_PER_BLOCK * INDIRECT_PER_BLOCK;
-const MAX_FILE_BYTES: u64 = ((DIRECT + INDIRECT_PER_BLOCK + DOUBLE_BLOCKS) * BS) as u64;
+// Double-indirect can address ~4 GiB, but without EXT2_FEATURE_COMPAT_LARGE_FILE
+// the safe limit is 2 GiB.
+const MAX_FILE_BYTES: u64 = 0x7fff_f000;
 const ROOT_INO: u32 = 2;
 const S_IFDIR: u16 = 0x4000;
 const S_IFREG: u16 = 0x8000;
