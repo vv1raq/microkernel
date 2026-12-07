@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod display;
 pub mod dma;
 pub mod geni_bus;
+pub mod geni_i2c;
 pub mod gpu;
 pub mod idle;
 pub mod iommu;

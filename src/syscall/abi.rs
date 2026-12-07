@@ -168,6 +168,9 @@ pub const SYS_SIGRETURN: u64 = 131;
 pub const SYS_UNLINK: u64 = 132;
 /// `readdir(index, name_va, len) -> name_len | 0` — имя файла в корне EXT2.
 pub const SYS_READDIR: u64 = 133;
+/// `input_read(buf_va, max_events) -> count`. Событие:
+/// `{ u32 x, y, pressure, id, down, reserved }` (24 байта).
+pub const SYS_INPUT_READ: u64 = 134;
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;

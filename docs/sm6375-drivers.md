@@ -20,7 +20,7 @@
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |
-| Touchscreen | `qcom/touch.rs` | FDT-реестр |
+| Touchscreen | `input/touch.rs` | Goodix GT9896: GENI I2C FIFO, reset/AVDD/DVDD GPIO, отчёты 0x824E, очередь `SYS_INPUT_READ` |
 
 ## Устройства
 
@@ -49,7 +49,10 @@
 1. **Проверить UFS на железе**: PHY/UIC прошли по stock-последовательностям, но
    нужен реальный link startup; затем EXT2-rootfs уже монтируется как обычный
    block device. При необходимости — ICE/crypto.
-2. **GENI I2C transfer + GPI DMA** — тачскрин, датчики, PMIC.
+2. **Проверить Goodix GT9896 на железе**: I2C FIFO, reset/питание и отчёты
+   реализованы; firmware/config обычно уже загружены загрузчиком, иначе нужен
+   Goodix firmware update. Для датчиков/PMIC — GPI DMA и реальные SPMI/RPMh
+   транзакции.
 3. **SPMI/RPMh транзакции** — реальные регуляторы и PON.
 4. **MDSS clocks/regulators/SMMU + panel init** — дисплей.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.

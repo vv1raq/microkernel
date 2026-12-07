@@ -30,6 +30,7 @@ mod console;
 mod drivers;
 mod fdt;
 mod fs;
+mod input;
 mod mm;
 mod panic;
 mod sched;
@@ -78,6 +79,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     if nplat != 0 {
         kprintln!("platform: {} Qualcomm blocks initialized", nplat);
     }
+    input::touch::init(fdt.as_ref());
     // virtio-blk нужен до ФС/init: QEMU без -drive просто не найдёт block.
     if let Some(f) = fdt.as_ref() {
         drivers::phy::qcom_ufs::probe(f);

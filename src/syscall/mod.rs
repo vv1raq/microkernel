@@ -22,6 +22,7 @@ pub mod cap;
 pub mod device;
 pub mod fault;
 pub mod futex;
+pub mod input;
 pub mod lifecycle;
 pub mod proc;
 pub mod selftest;
@@ -195,6 +196,7 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_LSEEK => vfs::sys_lseek(a[0] as usize, a[1] as isize, a[2] as i32),
         abi::SYS_UNLINK => vfs::sys_unlink(a[0] as usize),
         abi::SYS_READDIR => vfs::sys_readdir(a[0] as usize, a[1] as usize, a[2] as usize),
+        abi::SYS_INPUT_READ => input::read(a[0] as usize, a[1] as usize),
         abi::SYS_FUTEX => futex::syscall(a[0] as usize, a[1], a[2], a[3]),
         abi::SYS_SIGNAL => proc::current()
             .ok_or(abi::ESRCH)

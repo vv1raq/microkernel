@@ -105,6 +105,11 @@ IRQ доставляется потоку, который вызвал `irq_regi
 | 110 | `lseek` | `fd, offset, whence` | новый offset |
 | 132 | `unlink` | `path_va` | 0 |
 | 133 | `readdir` | `index, name_va, len` | длина имени / 0 |
+| 134 | `input_read` | `buf_va, max_events` | число событий |
+
+Событие touch: `{ u32 x, y, pressure, id, down, reserved }` (24 байта).
+`down=1` — касание, `down=0` — отпускание. Координаты уже масштабированы
+в пиксели панели (1080×2400).
 
 fd 0/1/2 — консоль. `/dev/null`, `/dev/zero`, `/dev/console`, `/dev/tty`.
 Остальные пути — плоские имена в EXT2 (с ведущим `/` или без).
