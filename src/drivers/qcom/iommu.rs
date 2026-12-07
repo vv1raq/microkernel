@@ -1167,6 +1167,12 @@ pub fn map_with_prot(
     if end > (1u64 << ctx.ias) {
         return false;
     }
+    let Some(pa_end) = (pa as u64).checked_add(len as u64) else {
+        return false;
+    };
+    if pa_end > (1u64 << ctx.oas) {
+        return false;
+    }
     let _g = MAP_LOCK.lock();
     let mut off = 0usize;
     while off < len {
