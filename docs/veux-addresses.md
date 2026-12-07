@@ -1,25 +1,26 @@
-# Адреса veux (POCO X4 Pro 5G, SM6375)
+# veux Addresses (POCO X4 Pro 5G, SM6375)
 
-Источник: fastboot-ром `veux_global_images_OS1.0.12.0.TKCMIXM_13.0`
-(Android 13, `V816.0.12.0.TKCMIXM`), файлы `images/boot.img`,
-`images/vendor_boot.img`, `images/dtbo.img`. DTB извлечён из `vendor_boot.img`
-(смещение 1503232) и разобран `tools/fdtdump` (455 записей `reg`).
+Source: fastboot ROM `veux_global_images_OS1.0.12.0.TKCMIXM_13.0`
+(Android 13, `V816.0.12.0.TKCMIXM`), files `images/boot.img`,
+`images/vendor_boot.img`, `images/dtbo.img`. The DTB was extracted from
+`vendor_boot.img` (offset 1503232) and parsed with `tools/fdtdump`
+(455 `reg` entries).
 
-## Платформа
+## Platform
 
-| Что | Адрес / значение | Источник |
+| Item | Address / value | Source |
 |---|---|---|
-| База RAM | `0x8000_0000` | reserved-memory, mainline `sm6375.dtsi` |
-| Размер RAM | заполняет ABL при загрузке | `/memory` в DTB: `reg = <0 0>` |
-| Адрес входа ядра | `0x8008_0000` (принят) | Linux arm64 Image, `text_offset = 0x80000` |
+| RAM base | `0x8000_0000` | reserved-memory, mainline `sm6375.dtsi` |
+| RAM size | filled in by ABL at boot | `/memory` in the DTB: `reg = <0 0>` |
+| Kernel entry address | `0x8008_0000` (adopted) | Linux arm64 Image, `text_offset = 0x80000` |
 | GICD | `0x0f20_0000` + `0x1_0000` | `/soc/interrupt-controller@f200000` |
-| GICR | `0x0f24_0000` + `0x10_0000` | там же (`reg[1]`, 8 CPU) |
+| GICR | `0x0f24_0000` + `0x10_0000` | same place (`reg[1]`, 8 CPU) |
 | Generic timer IRQ | INTID 30 (PPI 14, NS physical) | `/soc/timer` (`arm,armv8-timer`) |
 | Timer memory | `0x0f42_0000` + `0x1000` | `/soc/timer@f420000` (`arm,armv7-timer-mem`) |
 | PSCI | `method = "smc"` | `/soc/psci` (`arm,psci-1.0`) |
 | CPU MPIDR | `0x000`, `0x100`, …, `0x700` | `/cpus/cpu@*` |
-| **Консольный UART** | `0x04c8_c000` + `0x4000` | `/soc/qcom,qup_uart@4c8c000` (`qcom,msm-geni-console`, ok) |
-| Подтверждение консоли | `earlycon=msm_geni_serial,0x04C8C000`, `console=ttyMSM0,115200n8` | cmdline `vendor_boot.img` |
+| **Console UART** | `0x04c8_c000` + `0x4000` | `/soc/qcom,qup_uart@4c8c000` (`qcom,msm-geni-console`, ok) |
+| Console confirmation | `earlycon=msm_geni_serial,0x04C8C000`, `console=ttyMSM0,115200n8` | cmdline of `vendor_boot.img` |
 | UART1 | `0x04a8_4000` + `0x4000` | `/soc/qcom,qup_uart@4a84000` (`qcom,msm-geni-serial-hs`, ok) |
 | QUP0 wrapper | `0x04ac_0000` + `0x2000` | `/soc/qcom,qupv3_0_geni_se@4ac0000` |
 | QUP1 wrapper | `0x04cc_0000` + `0x2000` | `/soc/qcom,qupv3_1_geni_se@4cc0000` |
@@ -27,7 +28,7 @@
 
 ## boot.img (header v3)
 
-| Поле | Значение |
+| Field | Value |
 |---|---|
 | magic | `ANDROID!` |
 | header_version | 3 |
@@ -37,20 +38,20 @@
 | kernel_size | `45480448` |
 | ramdisk_size | `22061278` |
 | os_version | `0x1600018c` |
-| cmdline | пусто |
+| cmdline | empty |
 
 ## vendor_boot.img (header v3)
 
-| Поле | Значение |
+| Field | Value |
 |---|---|
 | magic | `VNDRBOOT` |
 | header_version | 3 |
 | page_size | 4096 |
 | header_size | 2112 |
 | vendor_ramdisk_size | `1495296` |
-| dtb_size | `651045` (первый DTB — `324539` байт, остальное паддинг) |
+| dtb_size | `651045` (the first DTB is `324539` bytes, the rest is padding) |
 | dtb_addr | `0x1f00_0000` |
-| DTB offset в файле | `1503232` = `align(2112,4096) + align(1495296,4096)` |
+| DTB offset in file | `1503232` = `align(2112,4096) + align(1495296,4096)` |
 | tags_addr | `0x100` |
 | ramdisk_addr | `0x1000000` |
 
@@ -67,10 +68,10 @@ ip6table_raw.raw_before_defrag=1 firmware_class.path=/vendor/firmware
 buildvariant=user
 ```
 
-## Reserved-memory (18 регионов)
+## Reserved-memory (18 regions)
 
-Диапазоны, исключаемые из PMM как `no-map` (остальные зарезервированы, но
-остаются отображёнными):
+Ranges excluded from the PMM as `no-map` (the rest are reserved but
+remain mapped):
 
 ```
 [0x80000000, 0x80600000)  no-map
@@ -93,11 +94,12 @@ buildvariant=user
 [0xd0000000, 0xd0200000)
 ```
 
-## Полная таблица MMIO из DTB
+## Full MMIO table from the DTB
 
-Все узлы с `reg` (455 записей, включая disabled). `status` по умолчанию `okay`.
+All nodes with a `reg` property (455 entries, including disabled ones).
+`status` defaults to `okay`.
 
-| Узел | compatible | status | base | size |
+| Node | compatible | status | base | size |
 |---|---|---|---|---|
 | `/memory` | `` | okay | `0x0` | `0x0` |
 | `/reserved-memory/hyp@80000000` | `` | okay | `0x80000000` | `0x600000` |
@@ -555,16 +557,16 @@ buildvariant=user
 | `/soc/qcom,icnss@C800000` | `qcom,icnss` | okay | `0xc800000` | `0x800000` |
 | `/soc/qcom,icnss@C800000` | `qcom,icnss` | okay | `0xb0000000` | `0x10000` |
 
-## Замечания
+## Notes
 
-- `/memory` в DTB имеет `reg = <0 0 0 0>`: размер RAM дописывает ABL при
-  загрузке. База `0x8000_0000` видна по reserved-memory и mainline DTS.
-- Адрес входа ядра в boot header v3 не хранится; используется Linux arm64
-  Image header: `0x8000_0000 + text_offset(0x80000) = 0x8008_0000`.
-  `0x8000_8000` — ошибка от старого `kernel_offset` 0x8000; для этого образа
-  она не подходит.
-- `dtbo.img` накладывает оверлеи поверх базового DTB; UART-узлов в нём нет.
-  Таблица отражает базовый DTB из `vendor_boot.img`.
-- `status = disabled` у узла не означает, что адрес недоступен физически:
-  это лишь состояние драйвера в stock-ядре.
+- `/memory` in the DTB has `reg = <0 0 0 0>`: the RAM size is appended by ABL at
+  boot. The `0x8000_0000` base is evident from reserved-memory and the mainline DTS.
+- The kernel entry address is not stored in boot header v3; the Linux arm64
+  Image header is used instead: `0x8000_0000 + text_offset(0x80000) = 0x8008_0000`.
+  `0x8000_8000` is a mistake caused by the old `kernel_offset` 0x8000; it does not
+  apply to this image.
+- `dtbo.img` overlays additional data on top of the base DTB; there are no UART
+  nodes in it. The table reflects the base DTB from `vendor_boot.img`.
+- `status = disabled` on a node does not mean the address is physically
+  inaccessible: it is merely the state of the driver in the stock kernel.
 

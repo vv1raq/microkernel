@@ -55,8 +55,8 @@ unpack-boot: $(STOCK_BOOT)
 bootimg:
 	$(MAKE) build LOAD_BASE=$(SM6375_LOAD_BASE)
 	@if [ ! -f "$(RAMDISK)" ]; then \
-		echo "bootimg: нет ramdisk $(RAMDISK)."; \
-		echo "Сначала: make unpack-boot STOCK_BOOT=stock-boot.img"; \
+		echo "bootimg: no ramdisk at $(RAMDISK)."; \
+		echo "First run: make unpack-boot STOCK_BOOT=stock-boot.img"; \
 		exit 1; \
 	fi
 	$(PYTHON) $(MKBOOTIMG) --header_version $(BOOT_HEADER) \
@@ -64,7 +64,7 @@ bootimg:
 		$(if $(BOOT_ARGS),--cmdline "$(BOOT_ARGS)",) \
 		--os_version $(BOOT_OS_VER) --os_patch_level $(BOOT_PATCH) \
 		--out $(BOOT_OUT)
-	@echo "bootimg: $(BOOT_OUT) готов (header v$(BOOT_HEADER), LOAD_BASE=$(SM6375_LOAD_BASE))"
+	@echo "bootimg: $(BOOT_OUT) ready (header v$(BOOT_HEADER), LOAD_BASE=$(SM6375_LOAD_BASE))"
 
 disk:
 	@if [ ! -f "$(QEMU_DISK)" ]; then \

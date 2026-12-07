@@ -1,16 +1,16 @@
-# Драйверы SM6375: состояние
+# SM6375 drivers: status
 
-Таблица отражает, что уже есть в ядре после bring-up. «Probe» означает, что
-контроллер найден в FDT, MMIO замаплен, прочитаны идентификаторы/версия и
-зарегистрированы ресурсы; полноценный стек помечен отдельно.
+The table reflects what is already in the kernel after bring-up. "Probe" means
+that the controller was found in the FDT, MMIO was mapped, the identifiers/version
+were read and the resources were registered; a full stack is marked separately.
 
-## Платформенная инфраструктура
+## Platform infrastructure
 
-| Блок | Модуль | Состояние |
+| Block | Module | Status |
 |---|---|---|
 | Clock GCC/DISPCC/GPUCC | `qcom/clock.rs` | probe + generic branch gate |
 | Reset | `qcom/reset.rs` | probe + assert/deassert |
-| Regulators | `qcom/regulator.rs` | FDT-реестр, software enable |
+| Regulators | `qcom/regulator.rs` | FDT registry, software enable |
 | Pinctrl/GPIO | `qcom/pinctrl.rs` | probe + raw MMIO |
 | IPCC mailbox | `qcom/mailbox.rs` | probe + raw send/recv |
 | GPI DMA | `qcom/dma.rs` | probe |
@@ -20,18 +20,18 @@
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |
-| Touchscreen | `input/touch.rs` | Goodix GT9896: GENI I2C FIFO, reset/AVDD/DVDD GPIO, отчёты 0x824E, очередь `SYS_INPUT_READ` |
+| Touchscreen | `input/touch.rs` | Goodix GT9896: GENI I2C FIFO, reset/AVDD/DVDD GPIO, 0x824E reports, `SYS_INPUT_READ` queue |
 
-## Устройства
+## Devices
 
-| Устройство | Модуль | Состояние |
+| Device | Module | Status |
 |---|---|---|
 | UART GENI | `drivers/uart/geni.rs` | TX/RX/IRQ |
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
-| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE, block backend для EXT2 |
-| GPT/rootfs | `drivers/block` | выбор `root=PARTLABEL=rootfs`, безопасное монтирование EXT2 без форматирования чужого раздела |
-| Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (если есть) |
-| USB DWC3 | `qcom/usb.rs` | probe + PHY; нет gadget/host |
+| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE, block backend for EXT2 |
+| GPT/rootfs | `drivers/block` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition |
+| Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (if present) |
+| USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
 | EPSS cpufreq | `qcom/cpufreq.rs` | probe |
 | MPM/PDC idle | `qcom/idle.rs` | probe |
@@ -42,22 +42,22 @@
 | Modem MSS/IPA | `qcom/modem.rs` | probe + MPSS region |
 | SDHCI | `qcom/mmc.rs` | probe, CAP/VERSION |
 | Crypto/RNG | `qcom/crypto.rs` | probe + raw RNG registers |
-| Sensors | `qcom/sensors.rs` | FDT-реестр |
+| Sensors | `qcom/sensors.rs` | FDT registry |
 
-## Что ещё нужно для реального устройства
+## What is still needed for real hardware
 
-1. **Проверить UFS на железе**: PHY/UIC прошли по stock-последовательностям, но
-   нужен реальный link startup; затем EXT2-rootfs уже монтируется как обычный
-   block device. При необходимости — ICE/crypto.
-2. **Проверить Goodix GT9896 на железе**: I2C FIFO, reset/питание и отчёты
-   реализованы; firmware/config обычно уже загружены загрузчиком, иначе нужен
-   Goodix firmware update. Для датчиков/PMIC — GPI DMA и реальные SPMI/RPMh
-   транзакции.
-3. **SPMI/RPMh транзакции** — реальные регуляторы и PON.
-4. **MDSS clocks/regulators/SMMU + panel init** — дисплей.
+1. **Verify UFS on hardware**: the PHY/UIC followed the stock sequences, but a
+   real link startup is needed; after that the EXT2 rootfs already mounts as an
+   ordinary block device. If necessary — ICE/crypto.
+2. **Verify the Goodix GT9896 on hardware**: the I2C FIFO, reset/power and reports
+   are implemented; the firmware/config is usually already loaded by the
+   bootloader, otherwise a Goodix firmware update is needed. For sensors/PMIC —
+   GPI DMA and real SPMI/RPMh transactions.
+3. **SPMI/RPMh transactions** — real regulators and PON.
+4. **MDSS clocks/regulators/SMMU + panel init** — display.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
-7. **SMMU mapping и interconnect** — DMA и производительность.
+7. **SMMU mapping and interconnect** — DMA and performance.
 
-Все блоки уже находят свои FDT-узлы и ресурсы, поэтому следующий шаг —
-подключать к ним transport-код, не переписывая обнаружение.
+All blocks already find their FDT nodes and resources, so the next step is to
+hook transport code up to them without rewriting the discovery.

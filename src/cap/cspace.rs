@@ -7,7 +7,7 @@ use super::object::{self, ObjRef, ObjType};
 use super::{CapError, Rights};
 use crate::config;
 
-const _: () = assert!(config::MAX_CAPS_PER_PROC <= 256, "handle хранит индекс слота в 8 битах");
+const _: () = assert!(config::MAX_CAPS_PER_PROC <= 256, "handle stores slot index in 8 bits");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handle(pub u32);
