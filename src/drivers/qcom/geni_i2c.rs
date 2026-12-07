@@ -1,8 +1,8 @@
-//! Qualcomm GENI I2C (QUP) в FIFO-режиме.
+//! Qualcomm GENI I2C (QUP) in FIFO mode.
 //!
-//! Регистры и последовательность взяты из `i2c-qcom-geni.c` и
+//! The registers and sequence are taken from `i2c-qcom-geni.c` and
 //! `qcom-geni-se.h`: SER clock config, SCL counters, M_CMD I2C_WRITE/READ,
-//! TX/RX FIFO. DMA не используется — для тачскрина достаточно FIFO.
+//! TX/RX FIFO. DMA is not used — FIFO is enough for the touchscreen.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -77,7 +77,7 @@ impl GeniI2c {
         self.mmio.w32(SE_GENI_M_IRQ_EN, 0);
         self.mmio.w32(SE_GENI_M_IRQ_CLEAR, 0xffff_ffff);
         self.mmio.w32(SE_GENI_CLK_SEL, 0);
-        // 400 kHz при source 19.2 MHz: div=2, high=5, low=12, cycle=24.
+        // 400 kHz with a 19.2 MHz source: div=2, high=5, low=12, cycle=24.
         self.mmio.w32(GENI_SER_M_CLK_CFG, (2 << 4) | 1);
         self.mmio.w32(SE_I2C_SCL_COUNTERS, (5 << 20) | (12 << 10) | 24);
         self.ready = true;
@@ -146,7 +146,7 @@ impl GeniI2c {
         self.ready && self.start_read(addr, out)
     }
 
-    /// Записать регистр (2 байта BE) и прочитать ответ — протокол Goodix.
+    /// Write a register (2 bytes BE) and read the response — Goodix protocol.
     pub fn write_read(&mut self, addr: u8, reg: u16, out: &mut [u8]) -> bool {
         let b = [(reg >> 8) as u8, reg as u8];
         if !self.start_write(addr, &b, true) {

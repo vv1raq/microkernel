@@ -1,4 +1,4 @@
-//! `input_read`: очередь touch-событий для EL0.
+//! `input_read`: touch event queue for EL0.
 use super::{abi, proc, SysResult};
 use crate::input::TouchEvent;
 

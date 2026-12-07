@@ -1,9 +1,9 @@
-//! Первый пользовательский процесс (этап 6).
+//! First user process (stage 6).
 //!
-//! Образ — маленький позиционно-независимый EL0-код из `init.S`. Загрузчик
-//! создаёт процесс, отображает код (RX) и стек (RW) как анонимную память,
-//! копирует образ через `write_user` и запускает поток, который делает eret
-//! в EL0. Страницы кода и стека создаются по page fault.
+//! The image is a small position-independent EL0 code blob from `init.S`. The
+//! loader creates the process, maps the code (RX) and stack (RW) as anonymous
+//! memory, copies the image via `write_user`, and starts a thread that does an
+//! eret into EL0. The code and stack pages are created on page fault.
 pub mod selftest;
 
 use crate::config;
@@ -28,7 +28,7 @@ fn image() -> &'static [u8] {
     }
 }
 
-/// Создать и запустить EL0-процесс. `mode` попадает в x0 при входе.
+/// Create and start an EL0 process. `mode` is placed in x0 on entry.
 pub fn spawn(mode: u64) -> Result<(u16, sched::Tid), isize> {
     let pid = proc::create()?;
     match spawn_in(pid, mode) {
@@ -52,8 +52,8 @@ fn spawn_in(pid: u16, mode: u64) -> Result<sched::Tid, isize> {
     let ttbr0 = proc::with(pid, |p| -> SysResult<u64> {
         p.map_anon(code_va, code_len, PROT_READ | PROT_EXEC)?;
         p.map_anon(stack_va, config::USER_STACK_SIZE, PROT_READ | PROT_WRITE)?;
-        // Guard-страница под стеком: переполнение стека упирается в неё,
-        // а не в чужую память.
+        // Guard page below the stack: a stack overflow hits it
+        // instead of someone else's memory.
         p.create_stack_guard(stack_va)?;
         p.write_user(code_va, code)?;
         p.sync_exec(code_va, code.len());

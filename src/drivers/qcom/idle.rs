@@ -1,7 +1,7 @@
-//! Idle/suspend: MPM (MSM Power Manager) и PDC wakeup controller.
+//! Idle/suspend: MPM (MSM Power Manager) and the PDC wakeup controller.
 //!
-//! Полный suspend требует RPMh, PDC-конфигурации и firmware. Здесь
-//! регистрируются контроллеры, необходимые для wakeup-прерываний.
+//! Full suspend requires RPMh, PDC configuration and firmware. Here the
+//! controllers needed for wakeup interrupts are registered.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -47,7 +47,7 @@ pub fn count() -> usize {
     CTRL.lock().iter().filter(|c| c.is_some()).count()
 }
 
-/// Разрешены ли wakeup-прерывания (диагностика).
+/// Whether wakeup interrupts are enabled (diagnostics).
 pub fn available() -> bool {
     count() != 0
 }

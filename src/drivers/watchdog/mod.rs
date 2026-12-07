@@ -1,2 +1,2 @@
-//! Watchdog-драйверы.
+//! Watchdog drivers.
 pub mod qcom;

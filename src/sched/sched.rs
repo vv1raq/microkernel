@@ -1,7 +1,7 @@
-//! Приоритетный планировщик (приоритеты 0..7, больше — важнее), глобальный лок,
-//! round-robin внутри приоритета, наследование приоритета, двухэтапное
-//! переключение: prev -> Switching, а Ready/Blocked/Zombie выставляются уже
-//! после сохранения его SP (в `finish_switch` на стеке следующего потока).
+//! Priority scheduler (priorities 0..7, higher is more important), global lock,
+//! round-robin within a priority, priority inheritance, two-stage
+//! switch: prev -> Switching, while Ready/Blocked/Zombie are set only
+//! after its SP has been saved (in `finish_switch` on the next thread's stack).
 #![allow(dead_code)]
 use super::context::{cpu_switch, Context};
 use super::smp::{self, NO_THREAD};
@@ -22,7 +22,7 @@ pub enum State {
     Free,
     Ready,
     Running,
-    /// Выбран переключатель: SP ещё не сохранён, поток не должен попадать в очереди.
+    /// Switch selected: SP not yet saved, the thread must not enter the queues.
     Switching,
     Blocked,
     Zombie,
@@ -37,7 +37,7 @@ pub struct Thread {
     ctx: Context,
     stack: usize,
     stack_pages: usize,
-    /// Начало выделенного диапазона (может включать guard-страницу).
+    /// Start of the allocated range (may include a guard page).
     stack_alloc: usize,
     stack_alloc_pages: usize,
     next: u16,
@@ -46,16 +46,16 @@ pub struct Thread {
     wake_tick: u64,
     wake_pending: bool,
     idle: bool,
-    /// TTBR0, который нужно поставить при переключении на поток (0 — ядро).
+    /// TTBR0 to install when switching to the thread (0 — kernel).
     ttbr0: u64,
-    /// Код возврата для join(); осмыслен в состоянии Zombie.
+    /// Return code for join(); meaningful in the Zombie state.
     exit_code: i64,
-    /// Процесс убит: поток должен завершиться при первой возможности.
+    /// Process killed: the thread must terminate at the first opportunity.
     kill_pending: bool,
     kill_code: i64,
-    /// Тиков в состоянии Ready без процессора (aging).
+    /// Ticks spent in the Ready state without a CPU (aging).
     age: u8,
-    /// Приоритет поднят именно aging'ом (сбрасывается при запуске).
+    /// Priority raised specifically by aging (reset on start).
     aged_boost: bool,
     pub name: [u8; 16],
 }
@@ -86,7 +86,7 @@ const THREAD_INIT: Thread = Thread {
     name: [0; 16],
 };
 
-// Вход в EL0 из подготовленного TrapFrame (asm в vectors.S).
+// Entry to EL0 from a prepared TrapFrame (asm in vectors.S).
 extern "C" {
     fn user_enter();
 }
@@ -108,7 +108,7 @@ static SCHED: SchedCell = SchedCell(UnsafeCell::new(Sched {
 }));
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Доступ к состоянию — только при удержании SCHED_LOCK.
+/// State access is allowed only while holding SCHED_LOCK.
 fn sc() -> &'static mut Sched {
     unsafe { &mut *SCHED.0.get() }
 }
@@ -165,14 +165,14 @@ fn set_name(t: &mut Thread, name: &str) {
     }
 }
 
-// ---------- создание ----------
+// ---------- creation ----------
 
-/// Создать idle-поток ядра `cpu`; текущий контекст ядра становится этим потоком.
-/// `stack_base` — нижняя граница стека (0 для загрузочного стека).
+/// Create an idle kernel thread for `cpu`; the current kernel context becomes that thread.
+/// `stack_base` is the bottom of the stack (0 for the boot stack).
 pub fn init_cpu_idle(cpu: usize, stack_base: usize) {
     let d = smp::lock_irq();
     let s = sc();
-    let t = &mut s.threads[cpu]; // слоты [0, MAX_CPUS) зарезервированы под idle
+    let t = &mut s.threads[cpu]; // slots [0, MAX_CPUS) are reserved for idle
     *t = THREAD_INIT;
     t.state = State::Running;
     t.idle = true;
@@ -188,16 +188,16 @@ pub fn init_cpu_idle(cpu: usize, stack_base: usize) {
     smp::unlock_irq(d);
 }
 
-/// Выделить стек потока. При HARDEN_STACK_GUARD под стеком есть страница,
-/// снятая из kernel identity mapping: переполнение упирается в fault.
+/// Allocate a thread stack. With HARDEN_STACK_GUARD there is a page below the
+/// stack removed from the kernel identity mapping: overflow hits a fault.
 fn alloc_stack(pages: usize) -> Option<(usize, usize, usize)> {
     let extra = if config::HARDEN_STACK_GUARD { 1 } else { 0 };
     let total = pages + extra;
     let raw = pmm::alloc_contiguous(total, 1)?;
     if extra != 0 {
         if mmu::guard_kernel_page(raw).is_err() {
-            // Не оставляем наполовину настроенный стек: без guard всё равно
-            // безопаснее продолжить, чем потерять страницы.
+            // Do not leave a half-configured stack: without the guard it is still
+            // safer to continue than to lose the pages.
             pmm::free_contiguous(raw, total);
             return None;
         }
@@ -218,14 +218,14 @@ fn free_stack(t: &mut Thread) {
 
 fn free_stack_parts(stack: usize, alloc: usize, alloc_pages: usize) {
     if stack != alloc {
-        // Вернуть guard-странице identity mapping, иначе PMM позже отдаст
-        // её процессу, а ядро не сможет обратиться к ней по PA.
+        // Restore the guard page's identity mapping, otherwise the PMM will later
+        // hand it to a process and the kernel won't be able to access it by PA.
         let _ = mmu::unguard_kernel_page(alloc);
     }
     pmm::free_contiguous(alloc, alloc_pages);
 }
 
-/// Создать поток ядра. Возвращает его Tid.
+/// Create a kernel thread. Returns its Tid.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize, prio: u8) -> Option<Tid> {
     if prio as usize >= PRIO {
         return None;
@@ -261,19 +261,19 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize, prio: u8) -> O
     }
 }
 
-/// Создать поток, который стартует в EL0 по адресу `entry`.
+/// Create a thread that starts in EL0 at address `entry`.
 ///
-/// Поток сначала НЕ ставится в очередь: вызывающий должен привязать его к
-/// процессу (`proc::bind`) и затем вызвать `start`, иначе планировщик может
-/// запустить его до привязки TTBR0/CSpace. На стеке ядра готовится TrapFrame:
-/// ERET восстановит его и уйдёт в EL0 с `user_sp`.
+/// The thread is initially NOT enqueued: the caller must bind it to a
+/// process (`proc::bind`) and then call `start`, otherwise the scheduler may
+/// run it before TTBR0/CSpace are bound. A TrapFrame is prepared on the kernel
+/// stack: ERET restores it and enters EL0 with `user_sp`.
 pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr0: u64) -> Option<Tid> {
     if prio as usize >= PRIO || user_sp & 0xf != 0 {
         return None;
     }
     let pages = config::KERNEL_STACK_SIZE / PAGE_SIZE;
     let (stack, alloc, alloc_pages) = alloc_stack(pages)?;
-    // Кадр кладём с 16-байтным выравниванием; restore_regs ожидает 304 байта.
+    // Place the frame with 16-byte alignment; restore_regs expects 304 bytes.
     let frame_addr = (stack + config::KERNEL_STACK_SIZE - size_of::<TrapFrame>()) & !0xf;
     let frame = frame_addr as *mut TrapFrame;
     unsafe {
@@ -281,9 +281,9 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
         (*frame).x[0] = arg;
         (*frame).sp_el0 = user_sp as u64;
         (*frame).elr = entry as u64;
-        // EL0t с разрешёнными IRQ: таймер должен вытеснять пользователя,
-        // иначе `kill` не сможет остановить процесс в плотном цикле.
-        // При входе в EL1 исключение само маскирует DAIF.
+        // EL0t with IRQ enabled: the timer must preempt the user,
+        // otherwise `kill` cannot stop a process in a tight loop.
+        // On entry to EL1 the exception itself masks DAIF.
         (*frame).spsr = 0;
     }
 
@@ -309,7 +309,7 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
             t.ttbr0 = ttbr0;
             t.ctx = Context::new(user_enter as usize, frame_addr, frame_addr);
             set_name(t, "user");
-            // Ready, но не в очереди — до `start` после привязки к процессу.
+            // Ready but not queued — until `start` after binding to the process.
             t.state = State::Ready;
             smp::unlock_irq(d);
             Some(i)
@@ -317,7 +317,7 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
     }
 }
 
-/// Поставить созданный `create_user_thread` поток в очередь.
+/// Enqueue a thread created by `create_user_thread`.
 pub fn start(tid: Tid) {
     let d = smp::lock_irq();
     let s = sc();
@@ -331,7 +331,7 @@ pub fn start(tid: Tid) {
     smp::kick_others();
 }
 
-/// Отменить поток, который ещё не был запущен (ошибка привязки к процессу).
+/// Cancel a thread that has not been started yet (process binding failed).
 pub fn cancel_unstarted(tid: Tid) {
     if tid >= config::MAX_THREADS {
         return;
@@ -346,7 +346,7 @@ pub fn cancel_unstarted(tid: Tid) {
     smp::unlock_irq(d);
 }
 
-/// TTBR0, сохранённый за потоком (0 — ядро).
+/// TTBR0 stored for the thread (0 — kernel).
 pub fn set_thread_ttbr0(tid: Tid, value: u64) {
     if tid >= config::MAX_THREADS {
         return;
@@ -356,10 +356,10 @@ pub fn set_thread_ttbr0(tid: Tid, value: u64) {
     smp::unlock_irq(d);
 }
 
-// ---------- переключение ----------
+// ---------- switching ----------
 
-/// Выбрать следующий поток и переключиться. Вызывается с SCHED_LOCK и
-/// замаскированными IRQ; ВОЗВРАЩАЕТСЯ С ОТПУЩЕННЫМ ЛОКОМ.
+/// Pick the next thread and switch to it. Called with SCHED_LOCK held and
+/// IRQ masked; RETURNS WITH THE LOCK RELEASED.
 fn switch_locked(after: State) {
     let cpu = smp::this();
     let s = sc();
@@ -389,27 +389,27 @@ fn switch_locked(after: State) {
     s.threads[next].quantum = config::SCHED_QUANTUM_TICKS;
     s.threads[next].age = 0;
     if s.threads[next].aged_boost {
-        // Aging дал временный приоритет; после получения CPU возвращаем
-        // базовый, чтобы inheritance/boost semantics не ломались.
+        // Aging granted a temporary priority; after getting the CPU, restore
+        // the base priority so inheritance/boost semantics are not broken.
         s.threads[next].prio = s.threads[next].base_prio;
         s.threads[next].aged_boost = false;
     }
     cpu.current = next;
     cpu.prev = prev;
-    // Адресное пространство следующего потока. Ядро (identity) и стеки
-    // присутствуют в любой таблице процесса, поэтому переключать TTBR0
-    // можно прямо здесь, до сохранения стека предыдущего потока.
+    // Address space of the next thread. The kernel (identity) and the stacks
+    // are present in every process table, so TTBR0 can be switched
+    // right here, before the previous thread's stack is saved.
     let ttbr = s.threads[next].ttbr0;
     mmu::activate_ttbr0(if ttbr != 0 { ttbr } else { mmu::kernel_ttbr0() });
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     let pc = &mut s.threads[prev].ctx as *mut Context;
     let nc = &s.threads[next].ctx as *const Context;
     unsafe { cpu_switch(pc, nc) };
-    // Мы снова работаем как `prev` (или как новый поток через thread_start).
+    // We are running as `prev` again (or as a new thread via thread_start).
     finish_switch();
 }
 
-/// Стадия 2: SP предыдущего потока сохранён — теперь можно публиковать его состояние.
+/// Stage 2: the previous thread's SP has been saved — now its state can be published.
 fn finish_switch() {
     let cpu = smp::this();
     let p = cpu.prev;
@@ -427,7 +427,7 @@ fn finish_switch() {
             }
             State::Blocked => s.threads[p].state = State::Blocked,
             State::Zombie => {
-                // мы уже на другом стеке — стек зомби можно вернуть
+                // we are already on another stack — the zombie's stack can be returned
                 let t = &mut s.threads[p];
                 t.state = State::Zombie;
                 if !t.idle {
@@ -438,8 +438,8 @@ fn finish_switch() {
         }
     }
     smp::raw_unlock();
-    // Поток могли убить, пока он стоял в очереди/блокировке. Проверяем после
-    // отпускания лока планировщика, чтобы `sched_thread_exit` мог взять его снова.
+    // The thread may have been killed while it was queued/blocked. Check after
+    // releasing the scheduler lock so `sched_thread_exit` can take it again.
     exit_if_killed();
 }
 
@@ -450,8 +450,8 @@ pub extern "C" fn sched_finish_switch() {
 
 #[no_mangle]
 pub extern "C" fn sched_thread_exit(code: i64) -> ! {
-    // оборвать IPC-обмены, убрать поток из очередей портов/futex и снять
-    // привязку к процессу до захвата лока планировщика
+    // tear down IPC exchanges, remove the thread from port/futex queues and drop
+    // the process binding before acquiring the scheduler lock
     crate::cap::ipc::thread_exit(current());
     crate::cap::ops::thread_exit(current());
     crate::syscall::futex::thread_exit(current());
@@ -470,14 +470,14 @@ pub fn exit_current(code: i64) -> ! {
     sched_thread_exit(code)
 }
 
-/// Добровольно уступить процессор.
+/// Voluntarily yield the CPU.
 pub fn yield_now() {
     let d = smp::lock_irq();
     switch_locked(State::Ready);
     irq_restore(d);
 }
 
-/// Заблокировать текущий поток до `wake`. Если `wake` уже был — вернуться сразу.
+/// Block the current thread until `wake`. If `wake` already happened, return immediately.
 pub fn block_current() {
     let d = smp::lock_irq();
     let s = sc();
@@ -503,7 +503,7 @@ pub fn sleep_ticks(n: u64) {
     irq_restore(d);
 }
 
-/// Разбудить поток (или запомнить пробуждение, если он ещё не заблокирован).
+/// Wake a thread (or remember the wakeup if it is not blocked yet).
 pub fn wake(tid: Tid) {
     let d = smp::lock_irq();
     let s = sc();
@@ -525,9 +525,9 @@ pub fn wake(tid: Tid) {
     }
 }
 
-/// Пометить поток завершающимся. Если он заблокирован — разбудить; если
-/// выполняется на другом CPU — попросить перепланирование. Фактический выход
-/// произойдёт в `exit_if_killed` на этом потоке (tick/IPI/переключение).
+/// Mark a thread as terminating. If it is blocked — wake it; if it is
+/// running on another CPU — ask for a reschedule. The actual exit
+/// happens in `exit_if_killed` on that thread (tick/IPI/switch).
 pub fn kill_thread(tid: Tid, code: i64) {
     if tid >= config::MAX_THREADS {
         return;
@@ -549,8 +549,8 @@ pub fn kill_thread(tid: Tid, code: i64) {
     smp::kick_others();
 }
 
-/// Завершить текущий поток, если его пометили убитым. Вызывается без лока
-/// планировщика (из finish_switch, tick, preempt_check).
+/// Terminate the current thread if it has been marked killed. Called without the
+/// scheduler lock (from finish_switch, tick, preempt_check).
 fn exit_if_killed() {
     let d = smp::lock_irq();
     let cur = smp::this().current;
@@ -565,7 +565,7 @@ fn exit_if_killed() {
     }
 }
 
-/// Тик таймера (из IRQ, после EOI).
+/// Timer tick (from IRQ, after EOI).
 pub fn tick() {
     exit_if_killed();
     smp::raw_lock();
@@ -575,7 +575,7 @@ pub fn tick() {
     let mut woke = false;
     if cpu.id == smp::boot_cpu() {
         s.ticks += 1;
-        // Watchdog не должен перезагрузить устройство, пока ядро работает.
+        // The watchdog must not reset the device while the kernel is running.
         if s.ticks % crate::drivers::watchdog::qcom::KICK_PERIOD_TICKS == 0 {
             crate::drivers::watchdog::qcom::kick();
         }
@@ -589,7 +589,7 @@ pub fn tick() {
             }
         }
     }
-    // Aging: потоки, долго стоящие в Ready, получают +1 приоритет.
+    // Aging: threads that sit in Ready for a long time get +1 priority.
     let mut boost = [0u16; config::MAX_THREADS];
     let mut nboost = 0usize;
     for i in config::MAX_CPUS..config::MAX_THREADS {
@@ -645,7 +645,7 @@ fn preempt_needed(s: &Sched, cur: usize) -> bool {
     }
 }
 
-/// Реакция на IPI перепланирования (из IRQ, после EOI).
+/// Reaction to a reschedule IPI (from IRQ, after EOI).
 pub fn preempt_check() {
     exit_if_killed();
     smp::raw_lock();
@@ -657,7 +657,7 @@ pub fn preempt_check() {
     }
 }
 
-/// Цикл простоя ядра (текущий контекст уже зарегистрирован как idle).
+/// Kernel idle loop (the current context is already registered as idle).
 pub fn run_idle() -> ! {
     loop {
         crate::sync::irq::irq_enable();
@@ -665,9 +665,9 @@ pub fn run_idle() -> ! {
     }
 }
 
-// ---------- наследование приоритета ----------
+// ---------- priority inheritance ----------
 
-/// Поднять эффективный приоритет потока (например, IPC-сервера при вызове клиента).
+/// Raise a thread's effective priority (e.g. an IPC server when a client calls it).
 pub fn boost(tid: Tid, prio: u8) {
     if prio as usize >= PRIO {
         return;
@@ -687,7 +687,7 @@ pub fn boost(tid: Tid, prio: u8) {
     smp::kick_others();
 }
 
-/// Вернуть базовый приоритет.
+/// Restore the base priority.
 pub fn unboost(tid: Tid) {
     let d = smp::lock_irq();
     let s = sc();
@@ -703,7 +703,7 @@ pub fn unboost(tid: Tid) {
     smp::unlock_irq(d);
 }
 
-// ---------- запросы ----------
+// ---------- queries ----------
 
 pub fn current() -> Tid {
     let d = irq_save();
@@ -733,7 +733,7 @@ pub fn thread_prio(tid: Tid) -> u8 {
     p
 }
 
-/// Код возврата зомби-потока.
+/// Return code of a zombie thread.
 pub fn exit_code(tid: Tid) -> Option<i64> {
     let d = smp::lock_irq();
     let r = if tid < config::MAX_THREADS && sc().threads[tid].state == State::Zombie {
@@ -745,7 +745,7 @@ pub fn exit_code(tid: Tid) -> Option<i64> {
     r
 }
 
-/// Дождаться завершения потока, опрашивая состояние раз в тик.
+/// Wait for a thread to finish, polling its state once per tick.
 pub fn join(tid: Tid, max_ticks: u64) -> Option<i64> {
     let end = ticks().saturating_add(max_ticks);
     loop {
@@ -761,7 +761,7 @@ pub fn join(tid: Tid, max_ticks: u64) -> Option<i64> {
     }
 }
 
-/// Освободить слот зомби-потока.
+/// Free the slot of a zombie thread.
 pub fn reap(tid: Tid) -> bool {
     let d = smp::lock_irq();
     let s = sc();
@@ -773,12 +773,12 @@ pub fn reap(tid: Tid) -> bool {
     ok
 }
 
-/// (тиков, переключений контекста)
+/// (ticks, context switches)
 pub fn stats() -> (u64, u64) {
     (ticks(), SWITCHES.load(Ordering::Relaxed))
 }
 
-/// Для backtrace без блокировок: лежит ли адрес в стеке текущего потока.
+/// For lock-free backtrace: whether the address lies in the current thread's stack.
 pub fn stack_contains(addr: usize) -> bool {
     if !smp::percpu_ready() {
         return false;

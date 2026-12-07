@@ -1,19 +1,20 @@
 //! Qualcomm APPS watchdog (SM6375: `qcom,msm-watchdog` @ `0x0f41_0000`).
 //!
-//! Загрузчик (ABL) оставляет watchdog включённым. Если его не отключить и не
-//! «кормить», устройство перезагружается через несколько секунд после старта
-//! ядра — именно это описано в `docs/sm6375.md`.
+//! The bootloader (ABL) leaves the watchdog enabled. If it is not disabled and
+//! not "fed", the device reboots a few seconds after the kernel starts — this
+//! is exactly what is described in `docs/sm6375.md`.
 //!
-//! Драйвер минимальный: пробует выключить WDT (`WDT_EN = 0`), а если железо
-//! не разрешает (secure watchdog), начинает периодически бить в `WDT_RST`.
-//! Кормление вызывается из тика таймера на boot-CPU (`watchdog::kick`).
+//! The driver is minimal: it first tries to disable the WDT (`WDT_EN = 0`), and
+//! if the hardware does not allow it (secure watchdog), it starts periodically
+//! kicking `WDT_RST`. Feeding is invoked from the timer tick on the boot CPU
+//! (`watchdog::kick`).
 use crate::config;
 use crate::fdt::Fdt;
 use crate::mm::mmu;
 use crate::sync::SpinLock;
 use core::ptr::{read_volatile, write_volatile};
 
-// ---- регистры APPS watchdog (совместимы с linux qcom-wdt) ----
+// ---- APPS watchdog registers (compatible with linux qcom-wdt) ----
 const WDT_RST: usize = 0x00;
 const WDT_EN: usize = 0x08;
 const WDT_BARK_TIME: usize = 0x1c;
@@ -24,13 +25,13 @@ const WDT_IRQ_STATUS: usize = 0x30;
 const WDT_IRQ_EN: usize = 0x34;
 const WDT_IRQ_CLEAR: usize = 0x38;
 
-/// Бит в `WDT_STATUS`, показывающий, что watchdog включён.
+/// Bit in `WDT_STATUS` indicating that the watchdog is enabled.
 const STATUS_ENABLED: u32 = 1;
-/// Регистр `WDT_RST` — «пнуть» watchdog.
+/// `WDT_RST` register — "kick" the watchdog.
 const RST_KICK: u32 = 1;
 
-/// Compatible-строки, которые встречаются в DTB Qualcomm (от старых SoC до
-/// SM6375). Более специфичные узлы идут первыми.
+/// Compatible strings found in Qualcomm DTBs (from older SoCs to
+/// SM6375). More specific nodes come first.
 const COMPATIBLES: &[&str] = &[
     "qcom,sm6375-wdt",
     "qcom,kpss-wdt-sm6375",
@@ -42,9 +43,9 @@ const COMPATIBLES: &[&str] = &[
 #[derive(Clone, Copy)]
 pub struct QcomWatchdog {
     base: usize,
-    /// После успешного выключения кормить не нужно.
+    /// After a successful disable there is no need to feed it.
     disabled: bool,
-    /// Сколько тиков назад последний раз кормили (диагностика).
+    /// How many ticks ago it was last fed (diagnostics).
     kicks: u64,
 }
 
@@ -63,25 +64,25 @@ impl QcomWatchdog {
         unsafe { write_volatile((self.base + off) as *mut u32, v) }
     }
 
-    /// Снять маску IRQ, выключить WDT и проверить результат.
-    /// Возвращает `true`, если watchdog удалось выключить.
+    /// Unmask the IRQ, disable the WDT and verify the result.
+    /// Returns `true` if the watchdog was successfully disabled.
     pub fn disable(&mut self) -> bool {
-        // Маска и очистка прерываний: bark-IRQ не должен попадать в GIC.
+        // Mask and clear interrupts: the bark-IRQ must not reach the GIC.
         self.w(WDT_IRQ_EN, 0);
         self.w(WDT_IRQ_CLEAR, 0xffff_ffff);
         self.w(WDT_EN, 0);
-        // Барьер перед чтением статуса.
+        // Barrier before reading the status.
         unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 
         let status = self.r(WDT_STATUS);
         let enabled_reg = (status & STATUS_ENABLED) != 0 || self.r(WDT_EN) != 0;
-        // Сброс «cause» от предыдущей загрузки, чтобы диагностика не путала.
+        // Clear the "cause" from the previous boot so diagnostics are not confused.
         self.w(WDT_RESET_STATUS, 0xffff_ffff);
         self.disabled = !enabled_reg;
         !enabled_reg
     }
 
-    /// Пнуть watchdog. Безопасно вызывать, даже если он выключен.
+    /// Kick the watchdog. Safe to call even if it is disabled.
     #[inline]
     pub fn kick(&mut self) {
         if self.disabled {
@@ -99,8 +100,8 @@ impl QcomWatchdog {
         self.disabled
     }
 
-    /// Значения таймеров bark/bite (для лога). На некоторых SoC регистры
-    /// могут быть не реализованы и читаться как 0.
+    /// Bark/bite timer values (for logging). On some SoCs the registers
+    /// may not be implemented and read as 0.
     pub fn timeouts(&self) -> (u32, u32) {
         (self.r(WDT_BARK_TIME), self.r(WDT_BITE_TIME))
     }
@@ -108,8 +109,8 @@ impl QcomWatchdog {
 
 static WATCHDOG: SpinLock<Option<QcomWatchdog>> = SpinLock::new(None);
 
-/// Найти watchdog в FDT, замапить MMIO и попытаться выключить его.
-/// Возвращает `Some(disabled)`; `None` — узла нет (например, QEMU virt).
+/// Find the watchdog in the FDT, map its MMIO and try to disable it.
+/// Returns `Some(disabled)`; `None` means there is no node (e.g. QEMU virt).
 pub fn init(fdt: Option<&Fdt>) -> Option<bool> {
     let fdt = fdt?;
     let mut found = None;
@@ -123,7 +124,7 @@ pub fn init(fdt: Option<&Fdt>) -> Option<bool> {
     if base == 0 || size == 0 {
         return None;
     }
-    // APPS watchdog живёт в MMIO; маппим как Device-nGnRnE до первого доступа.
+    // The APPS watchdog lives in MMIO; map it as Device-nGnRnE before the first access.
     if mmu::map_device(base, size.max(0x1000)).is_err() {
         return None;
     }
@@ -137,7 +138,7 @@ pub fn init(fdt: Option<&Fdt>) -> Option<bool> {
         bark,
         bite
     );
-    // Если выключить нельзя — сразу кормим, чтобы дожить до планировщика.
+    // If it cannot be disabled, feed it right away so we survive until the scheduler starts.
     if !disabled {
         wdt.kick();
     }
@@ -145,8 +146,8 @@ pub fn init(fdt: Option<&Fdt>) -> Option<bool> {
     Some(disabled)
 }
 
-/// Периодическое кормление (вызывается из тика на boot-CPU).
-/// Быстрый путь: лок берётся только при наличии watchdog.
+/// Periodic feeding (called from the tick on the boot CPU).
+/// Fast path: the lock is taken only if a watchdog is present.
 #[inline]
 pub fn kick() {
     if let Some(mut wdt) = WATCHDOG.try_lock() {
@@ -160,11 +161,11 @@ pub fn present() -> bool {
     WATCHDOG.lock().is_some()
 }
 
-/// (адрес, выключен ли) — для самотеста/диагностики.
+/// (address, whether disabled) — for self-tests/diagnostics.
 pub fn info() -> Option<(usize, bool)> {
     WATCHDOG.lock().as_ref().map(|w| (w.base(), w.disabled()))
 }
 
-/// Частота кормления: раз в секунду при SCHED_HZ=100 (значение не критично,
-/// лишь бы не попасть в окно bark).
+/// Feed rate: once per second with SCHED_HZ=100 (the exact value does not
+/// matter, as long as we stay out of the bark window).
 pub const KICK_PERIOD_TICKS: u64 = config::SCHED_HZ as u64;

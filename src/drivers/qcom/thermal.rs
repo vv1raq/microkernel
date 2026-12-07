@@ -1,7 +1,7 @@
 //! Thermal: Qualcomm TSENS.
 //!
-//! TSENS требует калибровочных данных из qfprom и таблицы датчиков; здесь
-//! контроллеры найдены/замаплены, доступно чтение версии и raw-регистров.
+//! TSENS requires calibration data from qfprom and a sensor table; here the
+//! controllers are found/mapped, and version and raw register reads are available.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;

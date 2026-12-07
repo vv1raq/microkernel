@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 #![allow(dead_code)]
-// Стилевые Clippy-правила, которые мешают низкоуровневому коду (имена
-// регистров/констант, обходы таблиц, const-инициализаторы с Atomic):
+// Stylistic Clippy lints that get in the way of low-level code (register/
+// constant names, table walks, const initializers with Atomic):
 #![allow(
     clippy::collapsible_if,
     clippy::declare_interior_mutable_const,
@@ -45,8 +45,8 @@ use core::arch::asm;
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
-    // DTB разбирается до консоли: на реальном железе адрес UART известен
-    // только из него, а запись по адресу QEMU-шного PL011 недопустима.
+    // The DTB is parsed before the console: on real hardware the UART address
+    // is known only from it, and writing to the QEMU PL011 address is not allowed.
     let fdt = match unsafe { Fdt::from_ptr(dtb) } {
         Ok(fdt) => Some(fdt),
         Err(_) => None,
@@ -70,8 +70,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         }
         Err(e) => panic!("memory init failed: {}", e),
     }
-    // Реестр устройств: FDT-узлы сопоставляются с встроенными драйверами.
-    // Он же служит allow-list для device_create.
+    // Device registry: FDT nodes are matched against built-in drivers.
+    // It also serves as the allow-list for device_create.
     let ndev = drivers::registry::discover(fdt.as_ref());
     let (ndrv, _) = drivers::registry::counts();
     kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
@@ -80,7 +80,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         kprintln!("platform: {} Qualcomm blocks initialized", nplat);
     }
     input::touch::init(fdt.as_ref());
-    // virtio-blk нужен до ФС/init: QEMU без -drive просто не найдёт block.
+    // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
     if let Some(f) = fdt.as_ref() {
         drivers::phy::qcom_ufs::probe(f);
     }
@@ -98,8 +98,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     if mm::mmu::pan_enabled() {
         kprintln!("hardening: PAN enabled");
     }
-    // Watchdog APPS на реальном SM6375 перезагружает устройство, если его не
-    // отключить/не кормить. На QEMU virt узла нет — вызов безопасен.
+    // The APPS watchdog on a real SM6375 reboots the device if it is not
+    // disabled/fed. On QEMU virt the node is absent, so the call is safe.
     drivers::watchdog::qcom::init(fdt.as_ref());
 
     if !mm::selftest::run() {
@@ -111,7 +111,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         unsafe { asm!("brk #0") };
     }
 
-    // ---- этап 3: прерывания, таймер, планировщик, SMP ----
+    // ---- stage 3: interrupts, timer, scheduler, SMP ----
     sched::smp::init_boot_cpu(fdt.as_ref());
     let cpu = sched::smp::this_id();
     let (gicd, gicr) = match fdt.as_ref().and_then(|f| f.gic_v3()) {
@@ -130,7 +130,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         panic!("GIC redistributor for boot CPU not found");
     }
     gic::enable_percpu(cpu, timer::irq(), config::GIC_DEFAULT_PRIORITY);
-    // UART RX: обработчик забирает байты из FIFO в кольцевой буфер консоли.
+    // UART RX: the handler moves bytes from the FIFO into the console ring buffer.
     if let Some(irq) = console::uart::init_rx(fdt.as_ref()) {
         arch::aarch64::irq::register(irq, console::uart::irq_handler);
         gic::enable_spi(irq, config::GIC_DEFAULT_PRIORITY, sched::smp::cpu_mpidr(cpu));
@@ -152,8 +152,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         panic!("cannot spawn ktest");
     }
     if config::BOOT_SHELL {
-        // init/shell — первая интерактивная EL0-программа. Самотесты идут
-        // параллельно; shell ждёт 2 с, поэтому лог не смешивается.
+        // init/shell — the first interactive EL0 program. Selftests run in
+        // parallel; the shell waits 2 s, so the log does not interleave.
         if let Err(e) = user::spawn(9) {
             kprintln!("shell: cannot spawn (errno {})", e);
         }

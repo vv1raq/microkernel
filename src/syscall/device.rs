@@ -1,12 +1,12 @@
-//! Устройства как capability: MMIO-маппинг и доставка IRQ в EL0-драйвер.
+//! Devices as capabilities: MMIO mapping and IRQ delivery to an EL0 driver.
 //!
-//! * `device_create(base, size, irq)` — capability на MMIO-окно и INTID;
-//! * `device_map(handle, hint, prot)` — отобразить окно как device-память;
+//! * `device_create(base, size, irq)` — capability for an MMIO window and INTID;
+//! * `device_map(handle, hint, prot)` — map the window as device memory;
 //! * `irq_register(handle)` / `irq_wait(handle)` / `irq_unregister(handle)` —
-//!   назначить текущий поток обработчиком и ждать прерывания.
+//!   make the current thread the handler and wait for an interrupt.
 //!
-//! Создавать device-capability на страницы RAM запрещено (`pmm::in_ram`),
-//! чтобы EL0-драйвер не мог читать/писать память ядра и других процессов.
+//! Creating a device capability for RAM pages is forbidden (`pmm::in_ram`),
+//! so an EL0 driver cannot read/write kernel or other-process memory.
 use super::{abi, proc, SysResult};
 use crate::cap::cspace::Handle;
 use crate::cap::Rights;
@@ -32,7 +32,7 @@ pub fn device_create(base: u64, size: u64, irq: u64) -> SysResult<isize> {
     if irq != 0 && (irq < 32 || irq >= config::IRQ_TABLE_SIZE as u64) {
         return Err(abi::EINVAL);
     }
-    // Нельзя выдать как «устройство» физическую память.
+    // Physical memory cannot be granted as a "device".
     let mut a = base;
     while a < end {
         if pmm::in_ram(a) {
@@ -40,9 +40,9 @@ pub fn device_create(base: u64, size: u64, irq: u64) -> SysResult<isize> {
         }
         a += PAGE_SIZE;
     }
-    // Если реестр FDT заполнен, MMIO-окно должно принадлежать известному
-    // устройству из DTB. Это не даёт процессу выдать capability на
-    // произвольный MMIO (например, на GIC или регистры питания).
+    // If the FDT registry is populated, the MMIO window must belong to a known
+    // device from the DTB. This prevents a process from issuing a capability for
+    // arbitrary MMIO (e.g. the GIC or power-management registers).
     let (_, devices) = crate::drivers::registry::counts();
     if devices != 0 && !crate::drivers::registry::contains_range(base, size) {
         return Err(abi::EPERM);
@@ -59,7 +59,7 @@ pub fn device_map(handle: u32, hint: u64, prot: u64) -> SysResult<isize> {
     let prot = prot as u32;
     let prot = prot & 7;
     if prot == 0 || prot & 4 != 0 {
-        // Нужен доступ к MMIO; исполнение из device-памяти запрещено.
+        // MMIO access is required; execution from device memory is forbidden.
         return Err(abi::EINVAL);
     }
     let va = proc::with_sys(pid, |p| {

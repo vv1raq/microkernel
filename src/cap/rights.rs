@@ -1,4 +1,4 @@
-//! Права доступа capability (битовая маска).
+//! Capability access rights (bit mask).
 use core::ops::BitOr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -6,25 +6,25 @@ pub struct Rights(pub u32);
 
 impl Rights {
     pub const NONE: Rights = Rights(0);
-    /// Чтение (shm, данные объекта).
+    /// Read (shm, object data).
     pub const READ: Rights = Rights(1 << 0);
-    /// Запись.
+    /// Write.
     pub const WRITE: Rights = Rights(1 << 1);
-    /// Исполнение (shm → PROT_EXEC).
+    /// Execute (shm -> PROT_EXEC).
     pub const EXEC: Rights = Rights(1 << 2);
-    /// Отправка (Port/Endpoint).
+    /// Send (Port/Endpoint).
     pub const SEND: Rights = Rights(1 << 3);
-    /// Приём (Port/Endpoint).
+    /// Receive (Port/Endpoint).
     pub const RECV: Rights = Rights(1 << 4);
-    /// Отображение в адресное пространство.
+    /// Map into an address space.
     pub const MAP: Rights = Rights(1 << 5);
-    /// Право создавать копии (dup/mint).
+    /// Right to create copies (dup/mint).
     pub const DUP: Rights = Rights(1 << 6);
-    /// Право передавать capability другому процессу (transfer).
+    /// Right to transfer a capability to another process (transfer).
     pub const GRANT: Rights = Rights(1 << 7);
-    /// Право уничтожить объект (destroy).
+    /// Right to destroy the object (destroy).
     pub const MANAGE: Rights = Rights(1 << 8);
-    /// Право отозвать все остальные capability на объект (revoke).
+    /// Right to revoke all other capabilities for the object (revoke).
     pub const REVOKE: Rights = Rights(1 << 9);
     pub const ALL: Rights = Rights((1 << 10) - 1);
 
@@ -34,11 +34,11 @@ impl Rights {
     pub const fn and(self, o: Rights) -> Rights {
         Rights(self.0 & o.0)
     }
-    /// Содержит ли `self` все биты `o`.
+    /// Whether `self` contains all bits of `o`.
     pub const fn contains(self, o: Rights) -> bool {
         self.0 & o.0 == o.0
     }
-    /// Является ли `self` подмножеством `o`.
+    /// Whether `self` is a subset of `o`.
     pub const fn subset_of(self, o: Rights) -> bool {
         self.0 & !o.0 == 0
     }

@@ -1,9 +1,9 @@
 //! GENI I2C/SPI controllers (QUP).
 //!
-//! На SM6375 I2C/SPI живут в двух QUP-обёртках (`qupv3_0/1`). Драйвер
-//! регистрирует включённые узлы `qcom,i2c-geni`/`qcom,spi-geni`, их MMIO и
-//! IRQ. GENI I2C transfer добавляет поверх transport-код (SE + GPI DMA);
-//! здесь — база для тачскрина, датчиков и PMIC-периферии.
+//! On SM6375 I2C/SPI live in two QUP wrappers (`qupv3_0/1`). The driver
+//! registers the enabled `qcom,i2c-geni`/`qcom,spi-geni` nodes, their MMIO and
+//! IRQs. GENI I2C transfer adds the transport code on top (SE + GPI DMA);
+//! this is the base for touchscreen, sensors and PMIC peripherals.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;

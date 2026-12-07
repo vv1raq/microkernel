@@ -1,14 +1,14 @@
-//! Futex: ожидание и пробуждение на 32-битном слове пользовательской памяти.
+//! Futex: wait and wake on a 32-bit word of user memory.
 //!
-//! Ключ таблицы — физический адрес слова. Это принципиально для shared
-//! memory: один и тот же регион может быть отображён в разные адресные
-//! пространства и по разным VA, но `futex_wait`/`futex_wake` сойдутся на
-//! одном ключе.
+//! The table key is the physical address of the word. This is essential for
+//! shared memory: the same region may be mapped into different address spaces
+//! and at different VAs, but `futex_wait`/`futex_wake` will meet on the same
+//! key.
 //!
-//! Протокол соответствует обычному futex: пользователь меняет слово и
-//! вызывает `FUTEX_WAKE`; ядро проверяет слово под локом таблицы, поэтому
-//! потерянное пробуждение невозможно (wake либо видит ожидающего, либо
-//! ожидающий видит новое значение и получает `EAGAIN`).
+//! The protocol matches a regular futex: the user changes the word and calls
+//! `FUTEX_WAKE`; the kernel checks the word under the table lock, so a lost
+//! wakeup is impossible (either the wake sees a waiter, or the waiter sees the
+//! new value and gets `EAGAIN`).
 use super::{abi, proc, SysResult};
 use crate::cap::object::WaitQueue;
 use crate::config;
@@ -57,8 +57,8 @@ impl Table {
     }
 }
 
-/// Короткая критическая секция futex-таблицы (IRQ замаскированы, чтобы
-/// поток не был вытеснен с удержанным локом).
+/// Short critical section of the futex table (IRQs are masked so the
+/// thread cannot be preempted while holding the lock).
 fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     let d = irq_save();
     let r = {
@@ -125,8 +125,8 @@ fn wait(uaddr: usize, expected: u32, timeout_ticks: u64) -> SysResult<isize> {
             let d = irq_save();
             let state = {
                 let mut t = FUTEX.lock();
-                // Проверка слова и постановка в очередь выполняются под одним
-                // локом: FUTEX_WAKE тоже берёт этот лок после записи слова.
+                // The word check and the enqueue happen under the same
+                // lock: FUTEX_WAKE also takes this lock after writing the word.
                 fence(Ordering::Acquire);
                 let cur = unsafe { core::ptr::read_volatile(key as *const u32) };
                 if cur != expected {
@@ -166,13 +166,13 @@ fn wait(uaddr: usize, expected: u32, timeout_ticks: u64) -> SysResult<isize> {
                     remove(key, me);
                     return Err(abi::ETIMEDOUT);
                 }
-                // Нас успели разбудить между проверкой и удалением.
+                // We were woken between the check and the removal.
                 return Ok(0);
             }
             sched::sleep_ticks(1);
         }
 
-        // Проснулись: если нас выбрали из очереди — успех, иначе повторить.
+        // Woken up: if we were dequeued — success, otherwise retry.
         if !contains(key, me) {
             return Ok(0);
         }
@@ -185,7 +185,7 @@ fn wake(uaddr: usize, count: u64) -> SysResult<isize> {
     Ok(n as isize)
 }
 
-/// Диспетчер `SYS_FUTEX`.
+/// `SYS_FUTEX` dispatcher.
 pub fn syscall(uaddr: usize, op: u64, val: u64, timeout_ticks: u64) -> SysResult<isize> {
     match op {
         abi::FUTEX_WAIT => wait(uaddr, val as u32, timeout_ticks),
@@ -194,7 +194,7 @@ pub fn syscall(uaddr: usize, op: u64, val: u64, timeout_ticks: u64) -> SysResult
     }
 }
 
-/// Число ожидающих на адресе (для самотеста; адрес переводится в PA).
+/// Number of waiters on the address (for the self-test; the address is translated to a PA).
 pub fn waiters(uaddr: usize) -> usize {
     match proc::resolve_u32(uaddr, false) {
         Ok(key) => with(|t| t.find(key).map(|i| t.slots[i].q.len()).unwrap_or(0)),
@@ -202,8 +202,8 @@ pub fn waiters(uaddr: usize) -> usize {
     }
 }
 
-/// Убрать завершившийся поток из всех futex-очередей, чтобы при переиспользовании
-/// tid пробуждение не досталось постороннему потоку.
+/// Remove an exited thread from all futex queues so that when a
+/// tid is reused, a wakeup does not go to an unrelated thread.
 pub fn thread_exit(tid: usize) {
     with(|t| {
         for i in 0..t.slots.len() {

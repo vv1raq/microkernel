@@ -1,8 +1,8 @@
-//! Самотест syscall-слоя: `svc`, shm и futex.
+//! Self-test of the syscall layer: `svc`, shm and futex.
 //!
-//! Выполняется в потоке ядра после этапа 4. Каждый вызов идёт через настоящий
-//! `svc #0` (вектор 4, Current EL SPx), то есть проверяется и ABI, и
-//! сохранение/восстановление кадра.
+//! Runs in a kernel thread after stage 4. Every call goes through a real
+//! `svc #0` (vector 4, Current EL SPx), so both the ABI and the
+//! save/restore of the frame are exercised.
 use super::{abi, futex, invoke, proc};
 use crate::cap::object;
 use crate::config::{self, PAGE_SIZE};
@@ -92,7 +92,7 @@ pub fn run() -> bool {
         "bind current thread to process"
     );
 
-    // ---- shm через SVC ----
+    // ---- shm via SVC ----
     check!(
         ok,
         invoke(abi::SYS_SHM_CREATE, [0, 0, 0, 0, 0, 0]) == -abi::EINVAL,
@@ -176,7 +176,7 @@ pub fn run() -> bool {
             "unmapped futex address rejected"
         );
 
-        // ---- futex: блокирующее ожидание и wake через другой VA ----
+        // ---- futex: blocking wait and wake via another VA ----
         check!(ok, peer_write(pid, va1u, 0), "reset futex word");
         WAITER_PID.store(pid, Ordering::Release);
         WAITER_VA.store(va1u, Ordering::Release);
@@ -206,8 +206,8 @@ pub fn run() -> bool {
                     "waiter is blocked in the futex queue"
                 );
 
-                // Меняем слово через ВТОРОЕ отображение и будим по нему:
-                // ключ futex — физический адрес, поэтому это то же слово.
+                // Change the word through the SECOND mapping and wake on it:
+                // the futex key is the physical address, so it is the same word.
                 check!(
                     ok,
                     peer_write(pid, va2u, 1),
@@ -233,7 +233,7 @@ pub fn run() -> bool {
             }
         }
 
-        // ---- futex: таймаут ----
+        // ---- futex: timeout ----
         check!(ok, peer_write(pid, va1u, 5), "arm futex word for timeout");
         let t0 = sched::ticks();
         let r = invoke(abi::SYS_FUTEX, [va1u as u64, abi::FUTEX_WAIT, 5, 3, 0, 0]);

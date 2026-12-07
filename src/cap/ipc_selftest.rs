@@ -1,6 +1,6 @@
-//! Самотест синхронного IPC. Вызывается из `cap::selftest::run` (поток ktest,
-//! приоритет DEFAULT_PRIORITY). Каждому тестовому потоку выдаётся собственная
-//! CSpace с урезанными правами через статический «почтовый ящик» `MAILBOX`.
+//! Synchronous IPC selftest. Called from `cap::selftest::run` (the ktest thread,
+//! priority DEFAULT_PRIORITY). Each test thread is given its own
+//! CSpace with reduced rights through the static "mailbox" `MAILBOX`.
 use super::cspace::{CSpace, Handle};
 use super::ipc;
 use super::ops::{self, Wait};
@@ -33,9 +33,9 @@ fn take_cs() -> Option<CSpace> {
     MAILBOX.lock().take()
 }
 
-/// Передать потоку копию capability `src` с правами `rights` и запустить его.
+/// Give the thread a copy of capability `src` with rights `rights` and start it.
 fn launch(a: &mut CSpace, src: Handle, rights: Rights, entry: extern "C" fn(usize), prio: u8) -> Option<usize> {
-    // предыдущий поток должен был забрать свою CSpace
+    // the previous thread must have picked up its CSpace already
     while MAILBOX.lock().is_some() {
         sched::sleep_ticks(1);
     }
@@ -73,14 +73,14 @@ fn finish(tid: Option<usize>) -> bool {
     }
 }
 
-// ---------- тестовые потоки ----------
+// ---------- test threads ----------
 
-/// Эхо-сервер: три запроса, отвечает слово+1, фиксирует badge и свой приоритет.
+/// Echo server: three requests, replies with word+1, records the badge and its own priority.
 extern "C" fn echo_server(h: usize) {
     let Some(cs) = take_cs() else { return };
     let h = Handle(h as u32);
     let me = sched::current();
-    sched::sleep_ticks(3); // первый клиент успеет встать в очередь отправителей
+    sched::sleep_ticks(3); // let the first client queue up among the senders
     let mut next = ipc::recv(&cs, h, Wait::Ticks(200));
     let mut n = 0;
     while let Ok(msg) = next {
@@ -98,7 +98,7 @@ extern "C" fn echo_server(h: usize) {
     }
 }
 
-/// Получатель без ответа (send).
+/// Receiver without a reply (send).
 extern "C" fn rx_thread(h: usize) {
     let Some(cs) = take_cs() else { return };
     sched::sleep_ticks(DELAY.load(Ordering::SeqCst));
@@ -111,14 +111,14 @@ extern "C" fn rx_thread(h: usize) {
     }
 }
 
-/// Сервер принимает запрос и умирает, не ответив.
+/// Server accepts a request and dies without replying.
 extern "C" fn dead_server(h: usize) {
     let Some(cs) = take_cs() else { return };
     sched::sleep_ticks(2);
     let _ = ipc::recv(&cs, Handle(h as u32), Wait::Ticks(200));
 }
 
-/// Получатель, который блокируется навсегда (пока endpoint не уничтожат).
+/// Receiver that blocks forever (until the endpoint is destroyed).
 extern "C" fn blocked_rx(h: usize) {
     let Some(cs) = take_cs() else { return };
     let code = match ipc::recv(&cs, Handle(h as u32), Wait::Forever) {
@@ -129,7 +129,7 @@ extern "C" fn blocked_rx(h: usize) {
     RES.store(code, Ordering::SeqCst);
 }
 
-/// Отправитель в переполненный порт.
+/// Sender into a full port.
 extern "C" fn port_sender(h: usize) {
     let Some(cs) = take_cs() else { return };
     let code = match ops::port_send_wait(&cs, Handle(h as u32), &[99], Wait::Forever) {
@@ -144,7 +144,7 @@ pub fn run(a: &mut CSpace) -> bool {
     kprintln!("sync IPC selftest:");
     let me_prio = config::DEFAULT_PRIORITY as u32;
 
-    // ---- call / reply / reply_recv, badge, наследование приоритета ----
+    // ---- call / reply / reply_recv, badge, priority inheritance ----
     let ep = ops::create_endpoint(a, Rights::ALL).unwrap_or(Handle::INVALID);
     let client = a.mint(ep, Rights::SEND, 0x77).unwrap_or(Handle::INVALID);
     let src = a.dup(ep, Rights::ALL).unwrap_or(Handle::INVALID);
@@ -162,7 +162,7 @@ pub fn run(a: &mut CSpace) -> bool {
 
     let srv = launch(a, src, Rights::RECV, echo_server, 1);
     check!(ok, srv.is_some(), "spawn echo server (prio 1)");
-    // сервер спит 3 тика: вызов становится в очередь отправителей
+    // the server sleeps for 3 ticks: the call is queued among the senders
     let r1 = ipc::call(a, client, &[41], Wait::Ticks(200));
     check!(ok, matches!(&r1, Ok(m) if m.len == 1 && m.words[0] == 42), "call: queued sender gets reply (41 -> 42)");
     check!(ok, BADGE.load(Ordering::SeqCst) == 0x77, "server sees the client's badge");
@@ -170,20 +170,20 @@ pub fn run(a: &mut CSpace) -> bool {
     if let Some(s) = srv {
         check!(ok, sched::thread_prio(s) == 1, "server priority restored after reply");
     }
-    sched::sleep_ticks(2); // сервер к этому времени ждёт в recv_q
+    sched::sleep_ticks(2); // by now the server is waiting in recv_q
     let r2 = ipc::call(a, client, &[100], Wait::Ticks(200));
     check!(ok, matches!(&r2, Ok(m) if m.words[0] == 101), "call: waiting receiver gets request directly (100 -> 101)");
     let r3 = ipc::call(a, client, &[7], Wait::Ticks(200));
     check!(ok, matches!(&r3, Ok(m) if m.words[0] == 8), "third call served");
     check!(ok, finish(srv), "server finished");
 
-    // ---- send без ответа ----
+    // ---- send without a reply ----
     let ep2 = ops::create_endpoint(a, Rights::ALL).unwrap_or(Handle::INVALID);
     let src2 = a.dup(ep2, Rights::ALL).unwrap_or(Handle::INVALID);
     RES.store(0, Ordering::SeqCst);
     DELAY.store(0, Ordering::SeqCst);
     let rx = launch(a, src2, Rights::RECV, rx_thread, config::DEFAULT_PRIORITY);
-    sched::sleep_ticks(3); // получатель уже ждёт
+    sched::sleep_ticks(3); // the receiver is already waiting
     check!(ok, ipc::send(a, ep2, &[5], Wait::Poll).is_ok(), "send to a waiting receiver (Poll)");
     check!(ok, finish(rx) && RES.load(Ordering::SeqCst) == 1 && GOT.load(Ordering::SeqCst) == 5, "receiver got the message");
 
@@ -197,7 +197,7 @@ pub fn run(a: &mut CSpace) -> bool {
     check!(ok, ipc::send(a, ep2, &[1], Wait::Ticks(2)).err() == Some(CapError::Timeout), "send times out without a receiver");
     check!(ok, ipc::recv(a, ep2, Wait::Poll).err() == Some(CapError::WouldBlock), "timed-out sender left the queue");
 
-    // ---- смерть сервера ----
+    // ---- server death ----
     let ep3 = ops::create_endpoint(a, Rights::ALL).unwrap_or(Handle::INVALID);
     let src3 = a.dup(ep3, Rights::ALL).unwrap_or(Handle::INVALID);
     let ds = launch(a, src3, Rights::RECV, dead_server, config::DEFAULT_PRIORITY);
@@ -205,7 +205,7 @@ pub fn run(a: &mut CSpace) -> bool {
     check!(ok, r.err() == Some(CapError::PeerDead), "caller gets PeerDead when the server exits without reply");
     check!(ok, finish(ds), "dead server reaped");
 
-    // ---- уничтожение endpoint будит ожидающих ----
+    // ---- destroying an endpoint wakes the waiters ----
     let ep4 = ops::create_endpoint(a, Rights::ALL).unwrap_or(Handle::INVALID);
     let src4 = a.dup(ep4, Rights::ALL).unwrap_or(Handle::INVALID);
     RES.store(0, Ordering::SeqCst);
@@ -214,7 +214,7 @@ pub fn run(a: &mut CSpace) -> bool {
     check!(ok, a.destroy(ep4).is_ok(), "destroy endpoint with a blocked receiver");
     check!(ok, finish(br) && RES.load(Ordering::SeqCst) == 2, "blocked receiver woke up with Stale");
 
-    // ---- порт: отправка с ожиданием места ----
+    // ---- port: sending while waiting for space ----
     let port = ops::create_port(a, Rights::ALL).unwrap_or(Handle::INVALID);
     let psrc = a.dup(port, Rights::ALL).unwrap_or(Handle::INVALID);
     let depth = config::PORT_QUEUE_DEPTH;

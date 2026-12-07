@@ -1,5 +1,5 @@
-// Единственная задача: передать линкеру linker.ld и (опционально) LOAD_BASE.
-// Пример: LOAD_BASE=0x80080000 cargo build --release
+// Single task: pass linker.ld and (optionally) LOAD_BASE to the linker.
+// Example: LOAD_BASE=0x80080000 cargo build --release
 use std::env;
 
 fn main() {

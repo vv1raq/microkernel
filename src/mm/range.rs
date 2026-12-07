@@ -1,4 +1,4 @@
-//! Полуинтервалы [start, end) и вычитание диапазонов.
+//! Half-open ranges [start, end) and range subtraction.
 #![allow(dead_code)]
 use crate::config::PAGE_SIZE;
 
@@ -24,7 +24,7 @@ pub fn align_down(v: usize, a: usize) -> usize {
     v & !(a - 1)
 }
 
-/// Добавить диапазон; false, если список полон.
+/// Add a range; false if the list is full.
 pub fn push(list: &mut [Range], n: &mut usize, r: Range) -> bool {
     if r.end <= r.start {
         return true;
@@ -37,8 +37,8 @@ pub fn push(list: &mut [Range], n: &mut usize, r: Range) -> bool {
     true
 }
 
-/// Вычесть [ex_start, ex_end) из списка. Возвращает true при нехватке места
-/// (в этом случае часть остатка потеряна — безопасная сторона для PMM).
+/// Subtract [ex_start, ex_end) from the list. Returns true on lack of space
+/// (in that case part of the remainder is lost — the safe side for the PMM).
 pub fn exclude(list: &mut [Range], n: &mut usize, ex_start: usize, ex_end: usize) -> bool {
     let mut overflow = false;
     let mut i = 0;
@@ -88,8 +88,8 @@ pub fn sort(list: &mut [Range]) {
     }
 }
 
-/// Слить перекрывающиеся/смежные диапазоны. Возвращает новый размер.
-/// Нужен для DTB, где `/memory` может быть описан несколькими узлами.
+/// Merge overlapping/adjacent ranges. Returns the new size.
+/// Needed for the DTB, where `/memory` may be described by several nodes.
 pub fn merge(list: &mut [Range], n: usize) -> usize {
     if n == 0 {
         return 0;

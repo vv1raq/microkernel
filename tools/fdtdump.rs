@@ -1,8 +1,8 @@
-//! Хостовый дамп DTB: переиспользует FDT-парсер ядра (`src/fdt/fdt.rs`).
+//! Host-side DTB dump: reuses the kernel FDT parser (`src/fdt/fdt.rs`).
 //!
-//! Сборка без cargo (чтобы не действовал .cargo/config ядра):
+//! Build without cargo (so the kernel .cargo/config does not apply):
 //!   rustc -O tools/fdtdump.rs -o tools/fdtdump.exe
-//! Запуск:
+//! Run:
 //!   tools/fdtdump.exe <dtb>
 mod config {
     pub const FDT_MAX_SIZE: usize = 2 * 1024 * 1024;
@@ -29,7 +29,7 @@ fn main() {
     let f = unsafe { Fdt::from_ptr(words.as_ptr() as usize) }.expect("bad dtb");
 
     if md {
-        // Полная таблица всех узлов с reg: | node | compatible | status | base | size |
+        // Full table of all nodes with reg: | node | compatible | status | base | size |
         let mut stack = [""; 16];
         let mut rows = 0usize;
         f.walk(|node| {

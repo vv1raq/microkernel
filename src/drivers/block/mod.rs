@@ -1,8 +1,8 @@
-//! Блочный слой: virtio-blk (QEMU virt) и заготовка UFS (SM6375).
+//! Block layer: virtio-blk (QEMU virt) and a UFS stub (SM6375).
 //!
-//! Драйвер работает синхронно: запросы сериализуются спинлоком, прерывания
-//! не используются (polling used-ring). Это достаточно для загрузки ФС и
-//! тестов; позже IRQ можно добавить без изменения API.
+//! The driver is synchronous: requests are serialized by a spinlock and
+//! interrupts are not used (polling the used ring). This is sufficient for
+//! loading a filesystem and tests; IRQs can be added later without changing the API.
 pub mod virtio_blk;
 
 use crate::fdt::Fdt;
@@ -11,7 +11,7 @@ use crate::sync::SpinLock;
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_SECTORS_PER_REQ: usize = 8;
 
-/// Устройство, которое умеет читать/писать секторы 512 байт.
+/// A device that can read and write 512-byte sectors.
 pub trait BlockDevice {
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str>;
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str>;
@@ -20,9 +20,9 @@ pub trait BlockDevice {
 
 static DEV: SpinLock<Option<virtio_blk::VirtioBlk>> = SpinLock::new(None);
 static INITED: SpinLock<bool> = SpinLock::new(false);
-/// UFS выбран как backend (реальный SM6375).
+/// UFS is selected as the backend (real SM6375).
 static USE_UFS: SpinLock<bool> = SpinLock::new(false);
-/// Смещение и размер выбранного GPT-раздела (в 512-байтных секторах).
+/// Offset and size of the selected GPT partition (in 512-byte sectors).
 static PART_OFFSET: SpinLock<u64> = SpinLock::new(0);
 static PART_SECTORS: SpinLock<u64> = SpinLock::new(0);
 
@@ -55,7 +55,7 @@ fn raw_write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
     g.as_mut().ok_or("no block device")?.write_sectors(lba, buf)
 }
 
-/// Разобрать GPT и вернуть раздел по имени (без учёта регистра).
+/// Parse the GPT and return a partition by name (case-insensitive).
 pub fn find_partition(name: &str) -> Option<Partition> {
     let mut hdr = [0u8; 512];
     raw_read(1, &mut hdr).ok()?;
@@ -119,8 +119,8 @@ pub fn is_partition() -> bool {
     *PART_SECTORS.lock() != 0
 }
 
-/// Найти virtio-mmio block device в реестре и инициализировать его.
-/// Вызывается после `mm::init`: MMIO маппится здесь.
+/// Find the virtio-mmio block device in the registry and initialize it.
+/// Called after `mm::init`: the MMIO region is mapped here.
 pub fn init(fdt: Option<&Fdt>) -> bool {
     let mut g = INITED.lock();
     if *g {
@@ -128,8 +128,8 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     }
     *g = true;
     let _ = fdt;
-    // Реестр уже содержит все virtio-mmio узлы; перебираем их, пока не
-    // встретим device_id = 2 (block).
+    // The registry already contains all virtio-mmio nodes; iterate over them
+    // until we find device_id = 2 (block).
     let mut i = 0;
     while let Some(d) = crate::drivers::registry::find(crate::drivers::registry::DriverId::VirtioMmio, i) {
         if d.base != 0 && d.size != 0 {
@@ -150,7 +150,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     false
 }
 
-/// Выбрать UFS как блочное устройство (после `ufs::init`).
+/// Select UFS as the block device (after `ufs::init`).
 pub fn use_ufs() {
     if crate::drivers::ufs::present() {
         *USE_UFS.lock() = true;
@@ -165,8 +165,8 @@ pub fn present() -> bool {
     *USE_UFS.lock() || DEV.lock().is_some()
 }
 
-/// Выбрать rootfs-раздел по bootarg `root=PARTLABEL=name`
-/// или найти `userdata`/`rootfs`/`linux` в GPT.
+/// Select the rootfs partition from the bootarg `root=PARTLABEL=name`
+/// or find `userdata`/`rootfs`/`linux` in the GPT.
 pub fn select_rootfs(bootargs: Option<&str>) {
     let mut want = None;
     if let Some(args) = bootargs {
@@ -212,16 +212,16 @@ pub fn write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
     raw_write(lba + off, buf)
 }
 
-/// Быстрый самотест: прочитать сектор 0 и проверить, что драйвер жив.
-/// Не сравнивает содержимое (диск может быть пустым).
+/// Quick self-test: read sector 0 and verify that the driver is alive.
+/// Does not compare contents (the disk may be empty).
 pub fn selftest() -> bool {
     let mut buf = [0u8; SECTOR_SIZE];
     if let Err(e) = read(0, &mut buf) {
         crate::kprintln!("block selftest: FAILED read ({})", e);
         return false;
     }
-    // Проверка записи на последнем секторе: сохранить, записать метку,
-    // прочитать обратно, восстановить.
+    // Write check on the last sector: save it, write a marker,
+    // read it back, then restore.
     let cap = capacity_sectors();
     if cap == 0 {
         return false;

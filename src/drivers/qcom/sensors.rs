@@ -1,8 +1,8 @@
-//! IIO-подобный реестр датчиков (акселерометр, магнитометр, ALS, proximity).
+//! IIO-like sensor registry (accelerometer, magnetometer, ALS, proximity).
 //!
-//! SM6375-платы обычно описывают датчики через I2C-узлы. Здесь они
-//! регистрируются по compatible, чтобы GENI I2C + конкретный драйвер могли
-//! подключиться без изменения ядра.
+//! SM6375 boards usually describe sensors via I2C nodes. Here they are
+//! registered by compatible so that GENI I2C plus a specific driver can
+//! attach without modifying the kernel.
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
 

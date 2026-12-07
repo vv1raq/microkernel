@@ -1,4 +1,4 @@
-//! Audio: LPASS/ADSP регионы для будущего Q6/WCD драйвера.
+//! Audio: LPASS/ADSP regions for the future Q6/WCD driver.
 use crate::drivers::mmio::Mmio;
 use crate::drivers::qcom::remoteproc::{self, Remote};
 use crate::fdt::Fdt;

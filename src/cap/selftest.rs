@@ -1,5 +1,5 @@
-//! Самотест capabilities. Запускается из потока ядра ktest (нужен планировщик
-//! для проверки блокирующего приёма).
+//! Capability selftest. Started from the ktest kernel thread (the scheduler is needed
+//! to test blocking receive).
 use super::cspace::{CSpace, Handle};
 use super::object::{self, ObjType};
 use super::ops::{self, Dir, Wait};
@@ -26,13 +26,13 @@ macro_rules! check {
 static SENDER_CS: SpinLock<Option<CSpace>> = SpinLock::new(None);
 static SENDER_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Поток-отправитель: имеет собственную CSpace с capability только на SEND.
+/// Sender thread: has its own CSpace with a capability for SEND only.
 extern "C" fn sender(h: usize) {
     let cs = SENDER_CS.lock().take();
     if let Some(cs) = cs {
         sched::sleep_ticks(4);
         let _ = ops::port_send(&cs, Handle(h as u32), &[0xfeed, 0xbeef]);
-    } // CSpace закрывается здесь (Drop) — ссылки на порт отпускаются
+    } // the CSpace is closed here (Drop) — references to the port are released
     SENDER_DONE.store(true, Ordering::SeqCst);
 }
 
@@ -56,7 +56,7 @@ pub fn run() -> bool {
     let mut a = CSpace::new();
     let mut b = CSpace::new();
 
-    // ---- создание объектов ----
+    // ---- object creation ----
     let ep = ops::create_endpoint(&mut a, Rights::ALL);
     let port = ops::create_port(&mut a, Rights::ALL);
     let shm = ops::create_shm(&mut a, 2, Rights::ALL);
@@ -85,12 +85,12 @@ pub fn run() -> bool {
     );
     check!(ok, ops::create_shm(&mut a, 0, Rights::ALL).err() == Some(CapError::BadArgs), "shm of 0 pages rejected");
 
-    // ---- проверки handle / типов / прав ----
+    // ---- handle / type / rights checks ----
     check!(ok, a.info(Handle::INVALID).err() == Some(CapError::InvalidHandle), "invalid handle rejected");
     check!(ok, a.info(Handle(63)).err() == Some(CapError::InvalidHandle), "unused slot rejected");
     check!(ok, a.lookup(ep, ObjType::Port, Rights::NONE).err() == Some(CapError::WrongType), "wrong object type rejected");
 
-    // ---- dup: права только уменьшаются ----
+    // ---- dup: rights can only be reduced ----
     let send_only = a.dup(port, Rights::SEND).unwrap_or(Handle::INVALID);
     check!(ok, a.lookup(send_only, ObjType::Port, Rights::SEND).is_ok(), "dup with reduced rights");
     check!(ok, a.lookup(send_only, ObjType::Port, Rights::RECV).err() == Some(CapError::NoRights), "reduced cap lacks RECV");
@@ -99,14 +99,14 @@ pub fn run() -> bool {
     check!(ok, a.dup(sd, Rights::SEND | Rights::RECV).err() == Some(CapError::NoRights), "rights escalation rejected");
     check!(ok, a.dup(port, Rights(1 << 20)).err() == Some(CapError::NoRights), "unknown rights bits rejected");
 
-    // ---- close / поколения handle ----
+    // ---- close / handle generations ----
     let tmp = a.dup(ep, Rights::SEND).unwrap_or(Handle::INVALID);
     check!(ok, a.close(tmp).is_ok() && a.info(tmp).err() == Some(CapError::InvalidHandle), "closed handle becomes invalid");
     let tmp2 = a.dup(ep, Rights::SEND).unwrap_or(Handle::INVALID);
     check!(ok, tmp2 != tmp && a.info(tmp).err() == Some(CapError::InvalidHandle), "reused slot gets a new generation");
     check!(ok, a.close(tmp2).is_ok() && a.close(tmp2).err() == Some(CapError::InvalidHandle), "double close rejected");
 
-    // ---- счётчик ссылок и освобождение ----
+    // ---- reference count and freeing ----
     {
         let before = object::live_count();
         let p3 = ops::create_port(&mut a, Rights::ALL).unwrap_or(Handle::INVALID);
@@ -145,7 +145,7 @@ pub fn run() -> bool {
     check!(ok, a.mint(port, Rights::SEND, 0).err() == Some(CapError::BadArgs), "zero badge rejected");
     check!(ok, a.mint(bh, Rights::SEND, 9).err() == Some(CapError::NoRights), "mint without DUP rejected");
 
-    // ---- очередь порта ----
+    // ---- port queue ----
     let depth = config::PORT_QUEUE_DEPTH;
     let mut filled = true;
     for i in 0..depth {
@@ -163,7 +163,7 @@ pub fn run() -> bool {
     check!(ok, ops::port_send(&a, send_only, &[1]).is_ok() && ops::port_recv(&a, send_only, Wait::Poll).err() == Some(CapError::NoRights), "recv needs RECV right");
     let _ = ops::port_recv(&a, port, Wait::Poll);
 
-    // ---- блокирующий приём ----
+    // ---- blocking receive ----
     let t0 = sched::ticks();
     check!(ok, ops::port_recv(&a, port, Wait::Ticks(3)).err() == Some(CapError::Timeout) && sched::ticks() - t0 >= 3, "timed recv on empty port times out");
     {
@@ -188,7 +188,7 @@ pub fn run() -> bool {
         }
     }
 
-    // ---- endpoint: очереди ожидания ----
+    // ---- endpoint: wait queues ----
     check!(ok, ops::endpoint_enqueue(&a, ep, Dir::Recv, 20).is_ok() && ops::endpoint_enqueue(&a, ep, Dir::Recv, 21).is_ok(), "endpoint: enqueue receivers");
     check!(
         ok,
@@ -226,7 +226,7 @@ pub fn run() -> bool {
         check!(ok, b.info(hd).err() == Some(CapError::Stale) && a.info(nm).err() == Some(CapError::Stale), "all capabilities become stale");
         check!(ok, ops::port_recv(&b, hd, Wait::Poll).err() == Some(CapError::Stale), "operations on stale capability fail");
         check!(ok, b.close(hd).is_ok() && a.close(nm).is_ok() && a.info(p2).err() == Some(CapError::InvalidHandle), "stale capabilities can be closed");
-        // новый объект в том же слоте не воскрешает старые capability
+        // a new object in the same slot does not resurrect old capabilities
         let p4 = ops::create_port(&mut a, Rights::ALL).unwrap_or(Handle::INVALID);
         check!(ok, b.info(hd).err() == Some(CapError::InvalidHandle), "stale handle does not alias a new object");
         let _ = a.close(p4);
@@ -251,7 +251,7 @@ pub fn run() -> bool {
                 let mut buf = [0u8; 4];
                 check!(ok, asp.read_user(va, &mut buf).is_ok() && u32::from_le_bytes(buf) == 0xcafe_f00d, "user mapping sees kernel writes");
                 check!(ok, a.destroy(shm).err() == Some(CapError::Busy), "destroy of a mapped region is Busy");
-                // закрыть все capability: страницы остаются, пока есть отображение
+                // close all capabilities: the pages remain while a mapping exists
                 let (_, free_mapped) = pmm::stats();
                 let _ = a.close(rw);
                 let _ = a.close(ro);
@@ -266,7 +266,7 @@ pub fn run() -> bool {
         }
     }
 
-    // ---- переполнение таблиц ----
+    // ---- table overflow ----
     {
         let mut c = CSpace::new();
         let r0 = a.info(ep).map(|x| x.obj).ok().and_then(object::refs).unwrap_or(0);
@@ -301,10 +301,10 @@ pub fn run() -> bool {
         check!(ok, object::live_count() == before, "pool recovers after release");
     }
 
-    // ---- синхронный IPC и блокирующая отправка в порт ----
+    // ---- synchronous IPC and blocking send to a port ----
     ok &= super::ipc_selftest::run(&mut a);
 
-    // ---- итоговая утечка ----
+    // ---- final leak check ----
     drop(a);
     drop(b);
     check!(ok, object::live_count() == base_objs, "no object leak");
@@ -317,7 +317,7 @@ pub fn run() -> bool {
 }
 
 impl CSpace {
-    /// Тестовый помощник: скопировать capability в чужую таблицу с полными правами.
+    /// Test helper: copy a capability into another table with full rights.
     fn transfer_dup_for_test(&mut self, h: Handle, dst: &mut CSpace) -> Result<Handle, CapError> {
         let c = self.info(h)?;
         dst.insert(c.obj, Rights::SEND, c.badge)

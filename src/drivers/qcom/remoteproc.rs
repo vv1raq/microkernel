@@ -1,7 +1,7 @@
-//! Remoteproc-регионы ADSP/CDSP/MPSS/WCN/IPA.
+//! Remoteproc regions ADSP/CDSP/MPSS/WCN/IPA.
 //!
-//! Firmware loader и SMSM/GLINK пока не реализованы; драйвер находит
-//! reserved-memory регионы, чтобы ими могли пользоваться IPC/audio/modem.
+//! The firmware loader and SMSM/GLINK are not implemented yet; the driver finds the
+//! reserved-memory regions so that IPC/audio/modem can use them.
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
 

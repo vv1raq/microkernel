@@ -1,8 +1,8 @@
 //! Qualcomm UFS host controller (UFSHCI 2.x/3.x) — SM6375.
 //!
-//! Обнаружение, PHY QMP v4, HCI/UTP/SCSI (см. `utp.rs`). Блочные операции
-//! идут через 4 KiB bounce buffer; UFS регистрируется как backend блочного
-//! слоя, поэтому EXT2 может монтировать rootfs с UFS.
+//! Discovery, PHY QMP v4, HCI/UTP/SCSI (see `utp.rs`). Block operations
+//! go through a 4 KiB bounce buffer; UFS is registered as a block-layer
+//! backend, so EXT2 can mount the rootfs from UFS.
 mod utp;
 
 use crate::drivers::mmio::Mmio;
@@ -88,8 +88,8 @@ impl Ufs {
         self.hci.capacity_sectors()
     }
 
-    /// Блочный слой оперирует 512-байтными секторами, а UFS LUN обычно
-    /// 4096. Читаем целый логический блок и копируем нужный срез.
+    /// The block layer operates on 512-byte sectors, while a UFS LUN is usually
+    /// 4096. Read a whole logical block and copy the needed slice.
     pub fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
         let bs = self.hci.block_size.max(512) as usize;
         if bs > 4096 {
@@ -112,8 +112,8 @@ impl Ufs {
         Ok(())
     }
 
-    /// Для неполного блока — read-modify-write, иначе EXT2 повредит соседние
-    /// данные в том же 4K-блоке.
+    /// For a partial block — read-modify-write, otherwise EXT2 would corrupt
+    /// neighboring data in the same 4K block.
     pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
         let bs = self.hci.block_size.max(512) as usize;
         if bs > 4096 {
@@ -140,7 +140,7 @@ impl Ufs {
     }
 }
 
-/// Попытаться обнаружить и включить UFS (на QEMU узла нет).
+/// Try to discover and enable UFS (there is no node on QEMU).
 pub fn init() -> bool {
     let Some(u) = Ufs::probe() else {
         return false;
@@ -170,7 +170,7 @@ pub fn write_sectors(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
     UFS.lock().as_mut().ok_or("ufs: not present")?.write_sectors(lba, buf)
 }
 
-/// Для диагностики: сырое чтение регистра контроллера.
+/// For diagnostics: raw read of a controller register.
 pub fn read_reg(off: usize) -> u32 {
     UFS.lock()
         .as_ref()

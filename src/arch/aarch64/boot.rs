@@ -1,4 +1,4 @@
-//! Подключает boot.S. Размер стека передаётся из config как const-операнд.
+//! Includes boot.S. The stack size is passed in from config as a const operand.
 use crate::config;
 use core::arch::global_asm;
 

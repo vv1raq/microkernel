@@ -1,8 +1,8 @@
-//! Кольцевой буфер ввода консоли.
+//! Console input ring buffer.
 //!
-//! Байты кладёт обработчик прерывания UART, забирает поток шелла через
-//! `read_byte`. Буфер переживает переполнение (старые байты теряются, новые
-//! сохраняются), поэтому ввод не блокирует IRQ.
+//! The UART interrupt handler pushes bytes and the shell thread pulls them via
+//! `read_byte`. The buffer survives overflow (old bytes are lost, new ones are
+//! kept), so input never blocks IRQs.
 use crate::sync::SpinLock;
 
 const RX_CAP: usize = 256;
@@ -21,7 +21,7 @@ static RX: SpinLock<RxRing> = SpinLock::new(RxRing {
     lost: 0,
 });
 
-/// Положить байт в очередь (из IRQ). При переполнении байт отбрасывается.
+/// Put a byte into the queue (from IRQ). On overflow the byte is dropped.
 pub fn push(b: u8) {
     let mut r = RX.lock();
     let next = (r.head + 1) % RX_CAP;
@@ -34,7 +34,7 @@ pub fn push(b: u8) {
     r.head = next;
 }
 
-/// Забрать байт, если он есть.
+/// Take a byte if one is available.
 pub fn pop() -> Option<u8> {
     let mut r = RX.lock();
     if r.head == r.tail {
@@ -50,7 +50,7 @@ pub fn available() -> usize {
     (r.head + RX_CAP - r.tail) % RX_CAP
 }
 
-/// Сколько байт потеряно из-за переполнения (диагностика).
+/// Number of bytes lost to overflow (diagnostics).
 pub fn lost() -> u32 {
     RX.lock().lost
 }

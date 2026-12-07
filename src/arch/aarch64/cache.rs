@@ -1,4 +1,4 @@
-//! Обслуживание кэшей (по виртуальным адресам; ядро работает с VA == PA).
+//! Cache maintenance (by virtual address; the kernel runs with VA == PA).
 #![allow(dead_code)]
 use core::arch::asm;
 

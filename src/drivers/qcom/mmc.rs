@@ -1,4 +1,4 @@
-//! SDHCI (SD/eMMC) Qualcomm.
+//! Qualcomm SDHCI (SD/eMMC).
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -24,7 +24,7 @@ pub fn probe(fdt: &Fdt) -> usize {
         if !node.has_compatible("qcom,sdhci-msm-v5") {
             return true;
         }
-        // У узла несколько reg; первый — SDHCI core.
+        // The node has several reg entries; the first one is the SDHCI core.
         if let Some((base, size)) = node.reg(0) {
             if let Some(mmio) = Mmio::map(base as usize, size as usize) {
                 let caps = mmio.r32(0x40);

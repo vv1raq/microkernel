@@ -1,13 +1,13 @@
-//! Глобальная таблица объектов ядра.
+//! Global kernel object table.
 //!
-//! Слот объекта: тип, поколение (`gen`), счётчик ссылок (`refs`, по одной на
-//! каждую capability), эпоха отзыва (`epoch`) и индекс в пуле состояния.
-//! `ObjRef` = (индекс слота, поколение): после освобождения слота поколение
-//! растёт, поэтому устаревшие ссылки обнаруживаются (`Stale`).
+//! Object slot: type, generation (`gen`), reference count (`refs`, one per
+//! capability), revocation epoch (`epoch`) and an index into the state pool.
+//! `ObjRef` = (slot index, generation): after a slot is freed the generation
+//! grows, so stale references are detected (`Stale`).
 //!
-//! Блокировка: один спинлок под маскированием IRQ. Внутри лока нельзя вызывать
-//! планировщик и PMM — отложенные действия возвращаются в `Cleanup` и
-//! выполняются уже после отпускания лока. Порядок локов: OBJECTS -> SCHED.
+//! Locking: a single spinlock with IRQs masked. Inside the lock the
+//! scheduler and the PMM must not be called — deferred actions are returned in
+//! `Cleanup` and executed after the lock is released. Lock order: OBJECTS -> SCHED.
 use super::ipc::ThreadIpc;
 use super::CapError;
 use crate::config::{self, IPC_MSG_WORDS};
@@ -47,13 +47,13 @@ struct ObjSlot {
     gen: u32,
     refs: u32,
     epoch: u32,
-    /// Индекс в пуле (Endpoint/Port/Shm) либо идентификатор (Process/Thread).
+    /// Index into the pool (Endpoint/Port/Shm) or an identifier (Process/Thread).
     data: u32,
 }
 
 const OBJ_INIT: ObjSlot = ObjSlot { ty: ObjType::Free, gen: 0, refs: 0, epoch: 0, data: 0 };
 
-// ---------- очередь ожидающих потоков ----------
+// ---------- waiting thread queue ----------
 
 #[derive(Clone, Copy)]
 pub struct WaitQueue {
@@ -64,7 +64,7 @@ pub struct WaitQueue {
 impl WaitQueue {
     pub const NEW: WaitQueue = WaitQueue { t: [0; WQ_LEN], n: 0 };
 
-    /// Добавить поток (повторное добавление игнорируется). false — очередь полна.
+    /// Add a thread (a repeated add is ignored). false — the queue is full.
     pub fn push(&mut self, tid: usize) -> bool {
         let v = tid as u16;
         if self.t[..self.n].contains(&v) {
@@ -104,7 +104,7 @@ impl WaitQueue {
         self.n
     }
 
-    /// Стоит ли поток в очереди (используется futex-слоем).
+    /// Whether the thread is in the queue (used by the futex layer).
     pub fn contains(&self, tid: usize) -> bool {
         self.t[..self.n].contains(&(tid as u16))
     }
@@ -120,9 +120,9 @@ impl WaitQueue {
     }
 }
 
-// ---------- состояние объектов ----------
+// ---------- object state ----------
 
-/// Endpoint: очереди потоков, ожидающих отправки/приёма (для синхронного IPC).
+/// Endpoint: queues of threads waiting to send/receive (for synchronous IPC).
 #[derive(Clone, Copy)]
 pub struct EndpointState {
     used: bool,
@@ -134,8 +134,8 @@ impl EndpointState {
     const NEW: EndpointState = EndpointState { used: false, send_q: WaitQueue::NEW, recv_q: WaitQueue::NEW };
 }
 
-/// Сообщение порта. `badge` берётся из capability отправителя (получатель
-/// видит, через какую capability пришло сообщение, и не может его подделать).
+/// Port message. `badge` is taken from the sender's capability (the receiver
+/// sees through which capability the message arrived and cannot forge it).
 #[derive(Clone, Copy, Debug)]
 pub struct Message {
     pub badge: u64,
@@ -147,16 +147,16 @@ impl Message {
     pub const ZERO: Message = Message { badge: 0, len: 0, words: [0; IPC_MSG_WORDS] };
 }
 
-/// Port: асинхронная очередь сообщений фиксированной глубины.
+/// Port: an asynchronous message queue of fixed depth.
 #[derive(Clone, Copy)]
 pub struct PortState {
     used: bool,
     head: usize,
     count: usize,
     q: [Message; config::PORT_QUEUE_DEPTH],
-    /// Потоки, ждущие данных (приём).
+    /// Threads waiting for data (receive).
     pub waiter: WaitQueue,
-    /// Потоки, ждущие места в очереди (отправка).
+    /// Threads waiting for queue space (send).
     pub send_waiter: WaitQueue,
 }
 
@@ -195,9 +195,9 @@ impl PortState {
     }
 }
 
-/// Notification: битовое множество 64 сигналов + очередь ожидающих.
-/// `signal(bits)` делает `bits |= bits`; `wait(mask)` возвращает и сбрасывает
-/// биты, пересекающиеся с `mask`.
+/// Notification: a bit set of 64 signals + a queue of waiters.
+/// `signal(bits)` does `bits |= bits`; `wait(mask)` returns and clears
+/// the bits intersecting with `mask`.
 #[derive(Clone, Copy)]
 pub struct NotificationState {
     used: bool,
@@ -209,14 +209,14 @@ impl NotificationState {
     const NEW: NotificationState = NotificationState { used: false, bits: 0, waiter: WaitQueue::NEW };
 }
 
-/// Device: MMIO-регион и (опционально) аппаратное прерывание.
-/// Capability на устройство даёт EL0-драйверу право замапить MMIO и получать IRQ.
+/// Device: an MMIO region and (optionally) a hardware interrupt.
+/// A capability for the device gives an EL0 driver the right to map MMIO and receive IRQs.
 #[derive(Clone, Copy)]
 pub struct DeviceState {
     used: bool,
     pub base: usize,
     pub size: usize,
-    /// INTID (0 — нет прерывания).
+    /// INTID (0 — no interrupt).
     pub irq: u32,
 }
 
@@ -224,7 +224,7 @@ impl DeviceState {
     const NEW: DeviceState = DeviceState { used: false, base: 0, size: 0, irq: 0 };
 }
 
-/// Shm: непрерывный физический регион. `pins` — число активных отображений.
+/// Shm: a contiguous physical region. `pins` — the number of active mappings.
 #[derive(Clone, Copy)]
 pub struct ShmState {
     used: bool,
@@ -237,9 +237,9 @@ impl ShmState {
     const NEW: ShmState = ShmState { used: false, base: 0, pages: 0, pins: 0 };
 }
 
-// ---------- отложенные действия ----------
+// ---------- deferred actions ----------
 
-/// Действия, которые нельзя делать под локом таблицы.
+/// Actions that must not be done under the table lock.
 pub struct Cleanup {
     wake: [u16; 2 * WQ_LEN],
     nwake: usize,
@@ -250,8 +250,8 @@ pub struct Cleanup {
 impl Cleanup {
     const NONE: Cleanup = Cleanup { wake: [0; 2 * WQ_LEN], nwake: 0, free_base: 0, free_pages: 0 };
 
-    /// Разбудить ожидавших (они перепроверят capability и получат `Stale`)
-    /// и вернуть страницы PMM.
+    /// Wake the waiters (they will recheck the capability and get `Stale`)
+    /// and return the pages to the PMM.
     pub fn run(self) {
         for i in 0..self.nwake {
             sched::wake(self.wake[i] as usize);
@@ -262,7 +262,7 @@ impl Cleanup {
     }
 }
 
-// ---------- таблица ----------
+// ---------- table ----------
 
 pub struct ObjTable {
     objs: [ObjSlot; config::MAX_KERNEL_OBJECTS],
@@ -271,14 +271,14 @@ pub struct ObjTable {
     pub(super) shms: [ShmState; config::MAX_SHM_REGIONS],
     pub(super) notifs: [NotificationState; config::MAX_NOTIFICATIONS],
     pub(super) devices: [DeviceState; config::MAX_DEVICES],
-    /// IPC-состояние потоков (индекс — tid).
+    /// IPC state of the threads (index — tid).
     pub(super) ipc: [ThreadIpc; config::MAX_THREADS],
     live: usize,
 }
 
 static TABLE: SpinLock<ObjTable> = SpinLock::new(ObjTable::new());
 
-/// Выполнить `f` под локом таблицы (IRQ замаскированы на время вызова).
+/// Execute `f` under the table lock (IRQs are masked for the duration of the call).
 pub fn with<R>(f: impl FnOnce(&mut ObjTable) -> R) -> R {
     let d = irq_save();
     let r = {
@@ -317,7 +317,7 @@ impl ObjTable {
         }
     }
 
-    /// Индекс данных объекта, если ссылка жива и тип совпадает.
+    /// Data index of the object, if the reference is alive and the type matches.
     pub fn typed(&self, r: ObjRef, ty: ObjType) -> Result<usize, CapError> {
         let s = self.slot(r)?;
         if s.ty != ty {
@@ -351,8 +351,8 @@ impl ObjTable {
         Ok(&mut self.devices[d])
     }
 
-    /// Создать объект (refs = 0). Для Shm: `a` = физический адрес, `b` = число
-    /// страниц; для Process/Thread: `a` = идентификатор.
+    /// Create an object (refs = 0). For Shm: `a` = physical address, `b` = number
+    /// of pages; for Process/Thread: `a` = identifier.
     fn alloc(&mut self, ty: ObjType, a: usize, b: usize) -> Result<ObjRef, CapError> {
         if ty == ObjType::Free {
             return Err(CapError::BadArgs);
@@ -390,7 +390,7 @@ impl ObjTable {
             _ => a,
         };
         let s = &mut self.objs[oi];
-        s.gen = s.gen.wrapping_add(1); // gen 0 никогда не выдаётся живому объекту
+        s.gen = s.gen.wrapping_add(1); // gen 0 is never handed out for a live object
         s.ty = ty;
         s.refs = 0;
         s.epoch = 0;
@@ -399,7 +399,7 @@ impl ObjTable {
         Ok(ObjRef { idx: oi as u16, gen: s.gen })
     }
 
-    /// Освободить объект независимо от счётчика ссылок.
+    /// Free the object regardless of its reference count.
     fn free_obj(&mut self, idx: usize) -> Cleanup {
         let (ty, data) = (self.objs[idx].ty, self.objs[idx].data as usize);
         let mut c = Cleanup::NONE;
@@ -442,7 +442,7 @@ impl ObjTable {
         c
     }
 
-    /// Взять ссылку. `expect` — ожидаемая эпоха (для копирования capability).
+    /// Take a reference. `expect` — the expected epoch (for copying a capability).
     pub fn retain(&mut self, r: ObjRef, expect: Option<u32>) -> Result<u32, CapError> {
         let s = self.slot_mut(r)?;
         if let Some(e) = expect {
@@ -460,7 +460,7 @@ impl ObjTable {
                 s.refs = s.refs.saturating_sub(1);
                 s.refs == 0
             }
-            Err(_) => false, // объект уже уничтожен — ссылка была «виртуальной»
+            Err(_) => false, // the object is already destroyed — the reference was "virtual"
         };
         if zero {
             Some(self.free_obj(r.idx as usize))
@@ -470,9 +470,9 @@ impl ObjTable {
     }
 }
 
-// ---------- публичный API ----------
+// ---------- public API ----------
 
-/// Создать объект (refs = 0; ссылку берёт `CSpace::insert`).
+/// Create an object (refs = 0; the reference is taken by `CSpace::insert`).
 pub fn create(ty: ObjType, a: usize, b: usize) -> Result<ObjRef, CapError> {
     with(|t| t.alloc(ty, a, b))
 }
@@ -487,7 +487,7 @@ pub fn release(r: ObjRef) {
     }
 }
 
-/// Уничтожить объект, на который никто не успел сослаться (откат создания).
+/// Destroy an object nobody had time to reference (creation rollback).
 pub fn discard(r: ObjRef) {
     let c = with(|t| {
         let alive = t.slot(r).is_ok();
@@ -502,8 +502,8 @@ pub fn discard(r: ObjRef) {
     }
 }
 
-/// Явное уничтожение: все capability на объект становятся `Stale`.
-/// Shm с активными отображениями уничтожить нельзя (`Busy`).
+/// Explicit destruction: all capabilities for the object become `Stale`.
+/// An Shm with active mappings cannot be destroyed (`Busy`).
 pub fn destroy(r: ObjRef) -> Result<(), CapError> {
     let c = with(|t| {
         let (ty, data) = {
@@ -519,7 +519,7 @@ pub fn destroy(r: ObjRef) -> Result<(), CapError> {
     Ok(())
 }
 
-/// Проверить, что объект жив и эпоха capability актуальна; вернуть тип.
+/// Check that the object is alive and the capability's epoch is current; return the type.
 pub fn check_any(r: ObjRef, epoch: u32) -> Result<ObjType, CapError> {
     with(|t| {
         let s = t.slot(r)?;
@@ -530,7 +530,7 @@ pub fn check_any(r: ObjRef, epoch: u32) -> Result<ObjType, CapError> {
     })
 }
 
-/// Поднять эпоху: все capability со старой эпохой перестают работать.
+/// Bump the epoch: all capabilities with the old epoch stop working.
 pub fn bump_epoch(r: ObjRef) -> Result<u32, CapError> {
     with(|t| {
         let s = t.slot_mut(r)?;
@@ -539,7 +539,7 @@ pub fn bump_epoch(r: ObjRef) -> Result<u32, CapError> {
     })
 }
 
-/// Сведения об объекте для `cap_info`: (тип, данные/id, ссылки, эпоха).
+/// Object information for `cap_info`: (type, data/id, refs, epoch).
 pub fn describe(r: ObjRef) -> Option<(ObjType, u64, u32, u32)> {
     with(|t| {
         let s = t.slot(r).ok()?;
@@ -547,12 +547,12 @@ pub fn describe(r: ObjRef) -> Option<(ObjType, u64, u32, u32)> {
     })
 }
 
-/// Число живых объектов (для самотестов и диагностики).
+/// Number of live objects (for selftests and diagnostics).
 pub fn live_count() -> usize {
     with(|t| t.live)
 }
 
-/// Текущий счётчик ссылок (None, если объект мёртв).
+/// Current reference count (None if the object is dead).
 pub fn refs(r: ObjRef) -> Option<u32> {
     with(|t| t.slot(r).ok().map(|s| s.refs))
 }

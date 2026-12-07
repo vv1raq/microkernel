@@ -1,14 +1,14 @@
-//! Реестр устройств и драйверов.
+//! Device and driver registry.
 //!
-//! При загрузке ядро обходит FDT и сопоставляет узлы со встроенными
-//! драйверами. Реестр используют:
-//! * `device_create`/`device_map` — EL0-драйвер получает capability на MMIO и
-//!   INTID только для существующего устройства;
-//! * user-space driver server — по имени узла находит устройство и запускает
-//!   обработчик (сам сервер загружается как обычный EL0-процесс).
+//! At boot the kernel walks the FDT and matches nodes against built-in
+//! drivers. The registry is used by:
+//! * `device_create`/`device_map` — an EL0 driver obtains a capability for MMIO
+//!   and an INTID only for an existing device;
+//! * the user-space driver server — finds a device by node name and starts the
+//!   handler (the server itself is loaded as an ordinary EL0 process).
 //!
-//! Границы `MAX_DRIVERS`/`MAX_DEVICES` из `config.rs` теперь реально
-//! применяются: лишние узлы не регистрируются (а не молча ломают загрузку).
+//! The `MAX_DRIVERS`/`MAX_DEVICES` limits from `config.rs` are now actually
+//! enforced: extra nodes are not registered (instead of silently breaking boot).
 use crate::config;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -40,7 +40,7 @@ impl DriverId {
         }
     }
 
-    /// Может ли драйвер обслуживать узел с данным compatible.
+    /// Whether the driver can serve a node with the given compatible.
     fn matches(self, compat: &str) -> bool {
         match self {
             DriverId::Pl011 => compat == "arm,pl011",
@@ -111,8 +111,8 @@ fn add_driver(r: &mut Registry, d: DriverId) {
     r.driver_count += 1;
 }
 
-/// Сопоставить узлы FDT с драйверами. Возвращает число зарегистрированных
-/// устройств. Вызывать после `mm::init` (реестр только описывает, не мапит).
+/// Match FDT nodes against drivers. Returns the number of registered devices.
+/// Call after `mm::init` (the registry only describes, it does not map).
 pub fn discover(fdt: Option<&Fdt>) -> usize {
     let Some(fdt) = fdt else {
         return 0;
@@ -132,7 +132,7 @@ pub fn discover(fdt: Option<&Fdt>) -> usize {
         let Some(compat) = node.prop_str("compatible") else {
             return true;
         };
-        // compatible — список через '\0'; берём первую подходящую строку.
+        // compatible is a '\0'-separated list; take the first matching string.
         let mut driver = DriverId::None;
         let mut matched = "";
         for c in compat.split('\0') {
@@ -189,7 +189,7 @@ pub fn discover(fdt: Option<&Fdt>) -> usize {
     r.device_count
 }
 
-/// Найти зарегистрированное устройство по драйверу и индексу (0 — первое).
+/// Find a registered device by driver and index (0 is the first one).
 pub fn find(driver: DriverId, index: usize) -> Option<DeviceEntry> {
     REGISTRY.lock()
         .devices
@@ -199,9 +199,9 @@ pub fn find(driver: DriverId, index: usize) -> Option<DeviceEntry> {
         .copied()
 }
 
-/// Проверить, что MMIO-окно принадлежит известному устройству. Нужно
-/// `device_create`, чтобы процесс не мог выдать себе capability на память
-/// ядра или произвольный MMIO-адрес.
+/// Verify that the MMIO window belongs to a known device. This is needed by
+/// `device_create` so a process cannot grant itself a capability for kernel
+/// memory or an arbitrary MMIO address.
 pub fn contains_range(base: usize, size: usize) -> bool {
     let r = REGISTRY.lock();
     r.devices[..r.device_count]
@@ -214,8 +214,8 @@ pub fn counts() -> (usize, usize) {
     (r.driver_count, r.device_count)
 }
 
-/// Перечислить устройства (для диагностики/шелла). `out` получает не более
-/// `out.len()` записей; возвращает их число.
+/// Enumerate devices (for diagnostics/the shell). `out` receives at most
+/// `out.len()` entries; returns their count.
 pub fn list(out: &mut [DeviceEntry]) -> usize {
     let r = REGISTRY.lock();
     let n = out.len().min(r.device_count);

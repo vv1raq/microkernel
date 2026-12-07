@@ -1,4 +1,4 @@
-//! IOMMU/SMMU Qualcomm: probe ARM SMMU и qcom,qsmmu-v500.
+//! Qualcomm IOMMU/SMMU: probe ARM SMMU and qcom,qsmmu-v500.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;

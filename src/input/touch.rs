@@ -1,9 +1,9 @@
 //! Goodix GT9896 (goodix-gtx8) + GENI I2C.
 //!
-//! Протокол из stock `goodix_ts_i2c.c`: чтение отчёта с 0x824E, header
-//! [event, touch_num], далее по 8 байт на точку (id, x LE16, y LE16, w).
-//! Контроллер на veux: I2C 0x4c88000, addr 0x5d, reset GPIO21, IRQ GPIO22,
-//! AVDD GPIO51, DVDD GPIO44; raw-координаты 8640×19200.
+//! Protocol from stock `goodix_ts_i2c.c`: read the report from 0x824E, header
+//! [event, touch_num], then 8 bytes per point (id, x LE16, y LE16, w).
+//! Controller on veux: I2C 0x4c88000, addr 0x5d, reset GPIO21, IRQ GPIO22,
+//! AVDD GPIO51, DVDD GPIO44; raw coordinates 8640×19200.
 use super::TouchEvent;
 use crate::drivers::qcom::geni_i2c;
 use crate::drivers::qcom::pinctrl;
@@ -25,7 +25,7 @@ struct State {
     q: [TouchEvent; QUEUE],
     head: usize,
     tail: usize,
-    active: u32, // bitmask пальцев
+    active: u32, // finger bitmask
     ready: bool,
 }
 
@@ -43,7 +43,7 @@ fn push(e: TouchEvent) {
     let mut s = STATE.lock();
     let next = (s.head + 1) % QUEUE;
     if next == s.tail {
-        s.tail = (s.tail + 1) % QUEUE; // переполнение: теряем старое
+        s.tail = (s.tail + 1) % QUEUE; // overflow: drop the old entry
     }
     let head = s.head;
     s.q[head] = e;
@@ -100,7 +100,7 @@ fn report() {
             return;
         }
     }
-    // checksum: сумма first n*8+4 байт == 0
+    // checksum: sum of the first n*8+4 bytes == 0
     if n > 0 {
         let sum = buf[..n * 8 + 4].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         if sum != 0 {
@@ -119,7 +119,7 @@ fn report() {
         mask |= 1 << id;
         push(TouchEvent { x, y, pressure: w, id, down: 1, reserved: 0 });
     }
-    // отпускания для исчезнувших id
+    // releases for disappeared ids
     let prev = STATE.lock().active;
     let released = prev & !mask;
     if released != 0 {
@@ -139,7 +139,7 @@ extern "C" fn poll_task(_: usize) {
     }
 }
 
-/// Инициализация Goodix: найти узел, включить питание, сбросить, проверить ID.
+/// Goodix initialization: find the node, power it on, reset, verify the ID.
 pub fn init(fdt: Option<&Fdt>) -> bool {
     let Some(fdt) = fdt else {
         return false;
@@ -177,7 +177,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     if !geni_i2c::probe(fdt, 0x04c8_8000) {
         return false;
     }
-    // Питание и reset.
+    // Power and reset.
     pinctrl::gpio_out(avdd, true);
     pinctrl::gpio_out(dvdd, true);
     delay_ms(10);

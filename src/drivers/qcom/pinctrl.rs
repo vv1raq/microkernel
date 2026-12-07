@@ -1,8 +1,8 @@
-//! Pinctrl/GPIO: регистрация TLMM-контроллеров и raw-доступ.
+//! Pinctrl/GPIO: registration of TLMM controllers and raw access.
 //!
-//! Полноценный pin-mux зависит от таблицы функций конкретного SoC. Здесь
-//! регистрируются `gpio-controller` узлы, их база/размер и число GPIO, а
-//! драйверы могут настраивать конкретные регистры через `mmio()`.
+//! Full pin-muxing depends on the function table of a specific SoC. Here
+//! `gpio-controller` nodes are registered with their base/size and GPIO count, and
+//! drivers can configure specific registers through `mmio()`.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -67,8 +67,8 @@ pub fn raw_read(off: usize) -> u32 {
     first().map_or(0, |c| c.mmio.r32(off))
 }
 
-/// Qualcomm TLMM: один GPIO занимает 0x1000, `GPIO_IN_OUT` = +0x4
-/// (bit0 — value, bit1 — output enable).
+/// Qualcomm TLMM: one GPIO occupies 0x1000, `GPIO_IN_OUT` = +0x4
+/// (bit0 is the value, bit1 is output enable).
 pub fn gpio_out(pin: u32, value: bool) {
     if let Some(c) = first() {
         let off = pin as usize * 0x1000 + 0x4;

@@ -1,7 +1,7 @@
-//! Reset controllers Qualcomm (GCC/DISPCC/GPUCC).
+//! Qualcomm reset controllers (GCC/DISPCC/GPUCC).
 //!
-//! В Qualcomm reset-регистры обычно имеют пары SET/CLEAR по фиксированным
-//! смещениям; конкретные смещения задаёт драйвер устройства (UFS/USB/MDSS).
+//! In Qualcomm, reset registers usually come in SET/CLEAR pairs at fixed
+//! offsets; the device driver (UFS/USB/MDSS) supplies the specific offsets.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -44,7 +44,7 @@ fn ctrl(name: &str) -> Option<ResetController> {
     CTRL.lock().iter().flatten().copied().find(|c| c.node == name)
 }
 
-/// assert/deassert через пару регистров `set_off`/`clear_off` и бит.
+/// Assert/deassert via the `set_off`/`clear_off` register pair and a bit.
 pub fn assert(name: &str, set_off: usize, clear_off: usize, bit: u32) {
     if let Some(c) = ctrl(name) {
         c.mmio.w32(clear_off, 1u32 << bit);

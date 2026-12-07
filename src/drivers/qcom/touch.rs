@@ -1,9 +1,9 @@
-//! Touchscreen: поиск I2C-узла и его ресурсов.
+//! Touchscreen: discovery of the I2C node and its resources.
 //!
-//! Полноценный драйвер требует I2C-транзакций и knowledge вендорского
-//! протокола (Focaltech/Novatek/Goodix). Здесь регистрируется узел, адрес
-//! I2C и IRQ, чтобы после появления GENI I2C можно было поднять конкретную
-//! панель без изменения остального ядра.
+//! A complete driver requires I2C transactions and knowledge of the vendor
+//! protocol (Focaltech/Novatek/Goodix). Here the node, the I2C address and the IRQ
+//! are registered so that, once GENI I2C is available, a specific
+//! panel can be brought up without modifying the rest of the kernel.
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
 

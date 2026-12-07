@@ -1,5 +1,5 @@
-//! Обработчик исключений: вывод вектора, ESR/ELR/FAR, регистров, backtrace, halt.
-//! Дамп таблиц страниц добавится вместе с MMU (этап 2).
+//! Exception handler: prints the vector, ESR/ELR/FAR, registers, backtrace, halt.
+//! Page-table dumping will be added together with the MMU (stage 2).
 use crate::arch::aarch64::cpu;
 use crate::{config, emergency_println};
 use core::arch::global_asm;
@@ -11,13 +11,13 @@ global_asm!(include_str!("vectors.S"));
 #[repr(C)]
 pub struct TrapFrame {
     pub x: [u64; 31],
-    /// Стек ядра на момент входа (не пользовательский SP).
+    /// Kernel stack at the time of entry (not the user SP).
     pub sp: u64,
     pub elr: u64,
     pub spsr: u64,
     pub esr: u64,
     pub far: u64,
-    /// SP_EL0: пользовательский стек. Обязателен при переключении потоков.
+    /// SP_EL0: user stack. Required when switching threads.
     pub sp_el0: u64,
 }
 
@@ -94,8 +94,8 @@ pub extern "C" fn exception_dispatch(vector: u64, frame: &TrapFrame) -> ! {
     cpu::halt()
 }
 
-/// Backtrace по цепочке frame pointer; границы — загрузочный стек
-/// (в этапе 3 добавятся стеки потоков).
+/// Backtrace over the frame pointer chain; the bounds are the boot stack
+/// (thread stacks will be added in stage 3).
 pub fn backtrace(mut fp: u64, pc: Option<u64>) {
     let (lo, hi) = (addr_of!(__boot_stack_bottom) as u64, addr_of!(__boot_stack_top) as u64);
     emergency_println!("Backtrace:");

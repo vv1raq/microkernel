@@ -11,7 +11,7 @@ test = false
 bench = false
 
 [dependencies]
-# Внешних крейтов нет.
+# No external crates.
 
 [profile.dev]
 panic = "abort"
@@ -23,4 +23,4 @@ lto = true
 codegen-units = 1
 panic = "abort"
 debug = false
-# frame pointers включаются флагом force-frame-pointers в .cargo/config.toml
+# frame pointers are enabled by the force-frame-pointers flag in .cargo/config.toml

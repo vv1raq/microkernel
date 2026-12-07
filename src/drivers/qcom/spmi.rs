@@ -1,8 +1,8 @@
-//! SPMI PMIC arbiter и дочерние PMIC-узлы.
+//! SPMI PMIC arbiter and child PMIC nodes.
 //!
-//! Регистры SPMI-транзакций требуют таблицы каналов PMIC; здесь найден
-//! контроллер, его окна и перечислены PMIC-узлы (PM6150/PM6150L и т.п.).
-//! Драйверы регуляторов/charger/PON используют этот реестр.
+//! SPMI transaction registers require the PMIC channel table; here the
+//! controller and its windows are found and the PMIC nodes are enumerated (PM6150/PM6150L etc.).
+//! The regulator/charger/PON drivers use this registry.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -38,7 +38,7 @@ pub fn probe(fdt: &Fdt) -> usize {
                 }
             }
         }
-        // PMIC-узлы — дети SPMI или узлы с qcom,spmi-pmic / pm6150.
+        // PMIC nodes are children of SPMI or nodes with qcom,spmi-pmic / pm6150.
         let is_pmic = node.has_compatible("qcom,spmi-pmic")
             || node.has_compatible("qcom,pm6150")
             || node.has_compatible("qcom,pm6150l")

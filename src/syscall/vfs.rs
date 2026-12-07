@@ -1,17 +1,17 @@
-//! VFS-заготовка и таблица файловых дескрипторов.
+//! VFS stub and file descriptor table.
 //!
-//! Реализует минимальный набор файловых операций: open/read/write/close/stat.
-//! На данный момент поддерживаются:
-//! - fd 0/1/2 — консоль (stdin/stdout/stderr);
-//! - /dev/null — поглощает запись, возвращает EOF на чтение;
-//! - /dev/zero — выдаёт нули при чтении, поглощает запись.
+//! Implements a minimal set of file operations: open/read/write/close/stat.
+//! Currently supported:
+//! - fd 0/1/2 — console (stdin/stdout/stderr);
+//! - /dev/null — swallows writes, returns EOF on read;
+//! - /dev/zero — returns zeros on read, swallows writes.
 
 use super::{abi, proc, SysResult};
 use crate::config::{self, MAX_FDS_PER_PROC, PAGE_SIZE};
 use crate::console;
 use crate::sync::SpinLock;
 
-/// Файловые флаги (подмножество POSIX O_*).
+/// File flags (subset of POSIX O_*).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum OpenFlags {
@@ -23,7 +23,7 @@ pub enum OpenFlags {
     APPEND = 0x400,
 }
 
-/// Режим файла (подмножество POSIX S_IF*).
+/// File mode (subset of POSIX S_IF*).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FileMode {
@@ -32,7 +32,7 @@ pub enum FileMode {
     IFIFO = 0x1000,
 }
 
-/// `stat` структура, совместимая с Linux (упрощённо).
+/// `stat` structure compatible with Linux (simplified).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Stat {
@@ -98,18 +98,18 @@ impl Stat {
     }
 }
 
-/// Трейт файла. Реализуется конкретными типами файлов (консоль, null, zero, регулярные файлы).
+/// File trait. Implemented by concrete file types (console, null, zero, regular files).
 pub trait File: Send + Sync {
-    /// Прочитать байты. Возвращает число прочитанных байт.
+    /// Read bytes. Returns the number of bytes read.
     fn read(&self, buf: &mut [u8], offset: &mut usize) -> SysResult<usize>;
 
-    /// Записать байты. Возвращает число записанных байт.
+    /// Write bytes. Returns the number of bytes written.
     fn write(&self, buf: &[u8], offset: &mut usize) -> SysResult<usize>;
 
-    /// Заполнить stat.
+    /// Fill in stat.
     fn stat(&self, st: &mut Stat) -> SysResult<()>;
 
-    /// Файлseek (поддержка offset).
+    /// Seek within the file (offset support).
     fn seek(&self, offset: &mut usize, whence: i32, pos: isize) -> SysResult<usize> {
         match whence {
             0 => { // SEEK_SET
@@ -118,7 +118,7 @@ pub trait File: Send + Sync {
             1 => { // SEEK_CUR
                 *offset = offset.saturating_add_signed(pos) as usize;
             }
-            2 => { // SEEK_END — для простых устройств не поддерживаем
+            2 => { // SEEK_END — not supported for simple devices
                 return Err(abi::EINVAL);
             }
             _ => return Err(abi::EINVAL),
@@ -126,21 +126,21 @@ pub trait File: Send + Sync {
         Ok(*offset)
     }
 
-    /// Флаги открытия (для проверки прав).
+    /// Open flags (for permission checks).
     fn flags(&self) -> OpenFlags;
 
-    /// Можно ли читать из файла.
+    /// Whether the file is readable.
     fn can_read(&self) -> bool {
         matches!(self.flags(), OpenFlags::RDONLY | OpenFlags::RDWR)
     }
 
-    /// Можно ли писать в файл.
+    /// Whether the file is writable.
     fn can_write(&self) -> bool {
         matches!(self.flags(), OpenFlags::WRONLY | OpenFlags::RDWR)
     }
 }
 
-/// Открытый файл: инстанс File + текущий offset + флаги.
+/// Open file: a File instance + current offset + flags.
 pub struct FileDesc {
     file: &'static dyn File,
     offset: usize,
@@ -177,7 +177,7 @@ impl FileDesc {
     }
 }
 
-/// Таблица файловых дескрипторов процесса.
+/// Per-process file descriptor table.
 pub struct FdTable {
     entries: [Option<FileDesc>; MAX_FDS_PER_PROC],
 }
@@ -189,19 +189,19 @@ impl FdTable {
         }
     }
 
-    /// Найти первый свободный слот.
+    /// Find the first free slot.
     fn alloc_fd(&mut self) -> Option<usize> {
         self.entries.iter().position(|e| e.is_none())
     }
 
-    /// Вставить дескриптор, вернуть fd.
+    /// Insert a descriptor and return the fd.
     pub fn insert(&mut self, desc: FileDesc) -> SysResult<usize> {
         let fd = self.alloc_fd().ok_or(abi::EMFILE)?;
         self.entries[fd] = Some(desc);
         Ok(fd)
     }
 
-    /// Получить mut-ссылку на дескриптор.
+    /// Get a mutable reference to the descriptor.
     pub fn get_mut(&mut self, fd: usize) -> SysResult<&mut FileDesc> {
         if fd >= MAX_FDS_PER_PROC {
             return Err(abi::EBADF);
@@ -209,7 +209,7 @@ impl FdTable {
         self.entries[fd].as_mut().ok_or(abi::EBADF)
     }
 
-    /// Удалить дескриптор.
+    /// Remove a descriptor.
     pub fn remove(&mut self, fd: usize) -> SysResult<FileDesc> {
         if fd >= MAX_FDS_PER_PROC {
             return Err(abi::EBADF);
@@ -217,19 +217,19 @@ impl FdTable {
         self.entries[fd].take().ok_or(abi::EBADF)
     }
 
-    /// Клонировать таблицу (для fork — пока не используется, но оставляем заготовку).
+    /// Clone the table (for fork — not used yet, but keep the stub).
     pub fn dup(&self, old_fd: usize, _new_fd: Option<usize>) -> SysResult<usize> {
         if old_fd >= MAX_FDS_PER_PROC {
             return Err(abi::EBADF);
         }
         let _ = self.entries[old_fd].as_ref().ok_or(abi::EBADF)?;
-        // Нельзя клонировать без Arc — пока возвращаем ошибку.
-        // При необходимости добавить Arc<dyn File> в FileDesc.
+        // Cannot clone without Arc — return an error for now.
+        // Add Arc<dyn File> to FileDesc if needed.
         Err(abi::ENOSYS)
     }
 }
 
-/// Консольный файл (stdin/stdout/stderr).
+/// Console file (stdin/stdout/stderr).
 pub struct ConsoleFile;
 
 impl ConsoleFile {
@@ -239,15 +239,15 @@ impl ConsoleFile {
         if g.is_none() {
             *g = Some(ConsoleFile);
         }
-        // Ссылка на static — безопасно, так как мы никогда не двигаем значение.
+        // A reference to a static — safe because we never move the value.
         unsafe { core::mem::transmute(g.as_ref().unwrap()) }
     }
 }
 
 impl File for ConsoleFile {
     fn read(&self, buf: &mut [u8], _offset: &mut usize) -> SysResult<usize> {
-        // stdin не блокируется в ядре: шелл получает EAGAIN и делает yield,
-        // иначе syscall держал бы PROC_LOCK во время ожидания ввода.
+        // stdin does not block in the kernel: the shell gets EAGAIN and yields,
+        // otherwise the syscall would hold PROC_LOCK while waiting for input.
         if buf.is_empty() {
             return Ok(0);
         }
@@ -257,8 +257,8 @@ impl File for ConsoleFile {
                 Ok(1)
             }
             None => {
-                // Резервный polling: если IRQ UART не пришёл (или GIC ещё не
-                // доставил его), забираем байты из FIFO напрямую.
+                // Fallback polling: if the UART IRQ did not arrive (or the GIC
+                // has not delivered it yet), take bytes directly from the FIFO.
                 let _ = crate::console::uart::poll_rx();
                 match crate::console::read_byte() {
                     Some(b) => {
@@ -282,11 +282,11 @@ impl File for ConsoleFile {
     }
 
     fn flags(&self) -> OpenFlags {
-        OpenFlags::RDWR // FileDesc проверяет реальные флаги
+        OpenFlags::RDWR // FileDesc checks the actual flags
     }
 }
 
-/// /dev/null — поглощает запись, возвращает EOF на чтение.
+/// /dev/null — swallows writes, returns EOF on read.
 pub struct NullFile;
 
 impl NullFile {
@@ -306,7 +306,7 @@ impl File for NullFile {
     }
 
     fn write(&self, buf: &[u8], _offset: &mut usize) -> SysResult<usize> {
-        Ok(buf.len()) // поглощаем всё
+        Ok(buf.len()) // swallow everything
     }
 
     fn stat(&self, st: &mut Stat) -> SysResult<()> {
@@ -319,7 +319,7 @@ impl File for NullFile {
     }
 }
 
-/// /dev/zero — выдаёт нули при чтении, поглощает запись.
+/// /dev/zero — returns zeros on read, swallows writes.
 pub struct ZeroFile;
 
 impl ZeroFile {
@@ -353,7 +353,7 @@ impl File for ZeroFile {
     }
 }
 
-/// Разбор флагов open из пользовательского int.
+/// Parse open flags from the user int.
 fn parse_open_flags(flags: u32) -> SysResult<OpenFlags> {
     let access = flags & 3;
     let base = match access {
@@ -362,13 +362,13 @@ fn parse_open_flags(flags: u32) -> SysResult<OpenFlags> {
         2 => OpenFlags::RDWR,
         _ => return Err(abi::EINVAL),
     };
-    // O_CREAT, O_TRUNC, O_APPEND — пока игнорируем для спец. файлов,
-    // но проверяем на конфликты.
+    // O_CREAT, O_TRUNC, O_APPEND — ignored for special files for now,
+    // but checked for conflicts.
     Ok(base)
 }
 
-/// Открыть файл по пути. Спецфайлы — `/dev/*`, остальное — EXT2 (плоские
-/// имена в корне, подкаталоги пока не поддерживаются).
+/// Open a file by path. Special files — `/dev/*`, everything else — EXT2 (flat
+/// names in the root, subdirectories not yet supported).
 fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
     let oflags = parse_open_flags(flags)?;
     let file: &'static dyn File = match path {
@@ -376,7 +376,7 @@ fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
         "/dev/null" => NullFile::new(),
         "/dev/zero" => ZeroFile::new(),
         _ => {
-            // Абсолютный и относительный путь эквивалентны: ФС плоская.
+            // Absolute and relative paths are equivalent: the FS is flat.
             let name = path.strip_prefix('/').unwrap_or(path);
             if name.is_empty() || name.contains('/') {
                 return Err(abi::ENOENT);
@@ -390,8 +390,8 @@ fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
     Ok(FileDesc::new(file, oflags))
 }
 
-/// Прочитать C-строку из пользовательской памяти, не выходя за границы
-/// страницы (VMA существует постранично). Возвращает длину без `\0`.
+/// Read a C string from user memory without crossing page boundaries
+/// (the VMA exists per page). Returns the length without `\0`.
 fn read_user_cstr(pid: u16, va: usize, out: &mut [u8]) -> SysResult<usize> {
     let mut total = 0usize;
     while total < out.len() {
@@ -451,7 +451,7 @@ pub fn sys_read(fd: usize, buf_va: usize, len: usize) -> SysResult<isize> {
         total += read_n;
         remaining -= read_n;
         if read_n < n {
-            break; // короткое чтение
+            break; // short read
         }
     }
     Ok(total as isize)
@@ -505,7 +505,7 @@ pub fn sys_stat(path_va: usize, stat_va: usize) -> SysResult<isize> {
     let len = read_user_cstr(pid, path_va, &mut path_buf)?;
     let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
 
-    let desc = vfs_open(path, 0)?; // флаги не важны для stat
+    let desc = vfs_open(path, 0)?; // flags are irrelevant for stat
     let mut st = Stat::default();
     desc.stat(&mut st)?;
 
@@ -580,7 +580,7 @@ pub fn sys_readdir(index: usize, name_va: usize, len: usize) -> SysResult<isize>
     Ok(n as isize)
 }
 
-/// Инициализация стандартных дескрипторов (0, 1, 2) для нового процесса.
+/// Initialize standard descriptors (0, 1, 2) for a new process.
 pub fn init_std_fds(pid: u16) -> SysResult<()> {
     proc::with_sys(pid, |p| -> SysResult<()> {
         // stdin

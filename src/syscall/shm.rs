@@ -1,8 +1,8 @@
-//! Shared memory через capability.
+//! Shared memory via capabilities.
 //!
-//! Регион создаётся как объект `Shm` в CSpace текущего процесса. Handle
-//! передаётся в `shm_map`; отображение закрепляет регион (pin), поэтому
-//! закрытие handle не освобождает страницы, пока живо отображение.
+//! A region is created as a `Shm` object in the current process's CSpace. The
+//! handle is passed to `shm_map`; the mapping pins the region, so closing the
+//! handle does not free the pages while the mapping is alive.
 use super::{abi, proc, SysResult};
 use crate::cap::cspace::Handle;
 
@@ -12,7 +12,7 @@ pub fn create(pages: usize) -> SysResult<Handle> {
     r
 }
 
-/// `hint == 0` — ядро выбирает виртуальный адрес из `USER_MMAP_BASE`.
+/// `hint == 0` — the kernel picks a virtual address from `USER_MMAP_BASE`.
 pub fn map(handle: u32, hint: usize, prot: u32) -> SysResult<usize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with(pid, |p| p.map_shm(Handle(handle), hint, prot))?

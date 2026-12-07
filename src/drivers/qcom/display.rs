@@ -1,9 +1,9 @@
-//! Display: MDSS/SDE, DSI controller/PHY, panel и simple-framebuffer.
+//! Display: MDSS/SDE, DSI controller/PHY, panel and simple-framebuffer.
 //!
-//! Полный DRM/KMS для veux требует SMMU, clocks, regulators и panel-таблиц.
-//! Здесь регистрируются блоки и, если загрузчик оставил simple-framebuffer,
-//! отдаётся готовый кадровый буфер — это позволяет вывести изображение без
-//! полноценного MDSS-драйвера.
+//! A full DRM/KMS stack for veux requires SMMU, clocks, regulators and panel tables.
+//! Here the blocks are registered and, if the bootloader left a simple-framebuffer,
+//! a ready-made framebuffer is exposed — this makes it possible to output an image without
+//! a complete MDSS driver.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -43,7 +43,7 @@ pub fn probe(fdt: &Fdt) -> usize {
     let mut n = 0usize;
     let mut panel = None;
     fdt.walk(|node| {
-        // simple-framebuffer (если есть в DT/загрузчике)
+        // simple-framebuffer (if present in DT/bootloader)
         if node.has_compatible("simple-framebuffer") {
             if let Some((base, size)) = node.reg(0) {
                 let w = node.prop_u32("width").unwrap_or(0);
@@ -105,7 +105,7 @@ pub fn panel_name() -> Option<&'static str> {
     *PANEL.lock()
 }
 
-/// Прочитать версию MDSS, если блок найден.
+/// Read the MDSS version if the block is found.
 pub fn mdss_version() -> Option<u32> {
     BLOCKS
         .lock()

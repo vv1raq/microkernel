@@ -1,10 +1,10 @@
-//! Реестр регуляторов (PMIC/RPMh) — пока software-модель.
+//! Regulator registry (PMIC/RPMh) — currently a software model.
 //!
-//! FDT описывает `regulator-name`, `regulator-min/max-microvolt`,
-//! `regulator-always-on`, `regulator-boot-on`. Драйверы устройств вызывают
-//! `enable(name)`, а конкретный PMIC/RPMh backend позже выполняет I2C/SPMI
-//! транзакцию. Сейчас состояние хранится в ядре; это позволяет UFS/экрану
-//! запрашивать питание и корректно логировать отсутствие регулятора.
+//! The FDT describes `regulator-name`, `regulator-min/max-microvolt`,
+//! `regulator-always-on`, `regulator-boot-on`. Device drivers call
+//! `enable(name)`, and a concrete PMIC/RPMh backend later performs the I2C/SPMI
+//! transaction. For now the state is kept in the kernel; this lets UFS/display
+//! request power and correctly log a missing regulator.
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
 
@@ -118,8 +118,8 @@ pub fn voltage(name: &str) -> Option<(u32, u32)> {
     })
 }
 
-/// Запросить питание для устройства: все перечисленные rails должны
-/// существовать. Возвращает число реально включённых rails.
+/// Request power for a device: all listed rails must
+/// exist. Returns the number of rails actually enabled.
 pub fn enable_rails(names: &[&str]) -> usize {
     let mut n = 0;
     for name in names {

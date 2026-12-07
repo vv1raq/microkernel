@@ -2,7 +2,7 @@ use core::arch::global_asm;
 
 global_asm!(include_str!("switch.S"));
 
-/// Сохранённый контекст потока ядра: x19..x30 и sp.
+/// Saved kernel thread context: x19..x30 and sp.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Context {
@@ -13,7 +13,7 @@ pub struct Context {
 impl Context {
     pub const ZERO: Context = Context { regs: [0; 12], sp: 0 };
 
-    /// Контекст нового потока: первое переключение попадает в thread_start.
+    /// Context of a new thread: the first switch lands in thread_start.
     pub fn new(entry: usize, arg: usize, stack_top: usize) -> Self {
         let mut c = Self::ZERO;
         c.regs[0] = entry as u64; // x19

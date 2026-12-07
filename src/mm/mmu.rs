@@ -1,10 +1,10 @@
-//! MMU: 4 KiB гранула, 48-бит VA, identity-отображение ядра (VA == PA), W^X.
-//! RAM — Normal WB, устройства — Device-nGnRnE. Свободные участки RAM
-//! отображаются блоками по 2 MiB, образ ядра — страницами 4 KiB с
-//! правами по секциям (text RX, rodata R, data/bss/stack RW+XN).
+//! MMU: 4 KiB granule, 48-bit VA, kernel identity mapping (VA == PA), W^X.
+//! RAM — Normal WB, devices — Device-nGnRnE. Free RAM regions
+//! are mapped as 2 MiB blocks, the kernel image as 4 KiB pages with
+//! per-section permissions (text RX, rodata R, data/bss/stack RW+XN).
 //!
-//! Блокировка: низкоуровневые функции (map_page, unmap_page, ...) вызываются
-//! при удержанном `PT_LOCK`; `map_device` берёт его сам.
+//! Locking: low-level functions (map_page, unmap_page, ...) are called
+//! with `PT_LOCK` held; `map_device` acquires it itself.
 #![allow(dead_code)]
 use super::pmm;
 use super::range::{align_down, align_up, Range};
@@ -34,7 +34,7 @@ pub const AF: u64 = 1 << 10;
 pub const NG: u64 = 1 << 11;
 pub const PXN: u64 = 1 << 53;
 pub const UXN: u64 = 1 << 54;
-/// Программный бит: страницей владеет адресное пространство (освободить при unmap/destroy).
+/// Software bit: the page is owned by the address space (free on unmap/destroy).
 pub const SW_OWNED: u64 = 1 << 55;
 
 pub const ATTR_KERNEL_RW: u64 = ATTR_IDX_NORMAL | AP_RW_EL1 | SH_INNER | AF | PXN | UXN;
@@ -81,13 +81,13 @@ pub fn kernel_l1() -> usize {
     KERNEL_L1.load(Ordering::Acquire)
 }
 
-/// TTBR0 ядра (ASID 0) — используется, когда поток не привязан к процессу.
+/// Kernel TTBR0 (ASID 0) — used when a thread is not bound to a process.
 pub fn kernel_ttbr0() -> u64 {
     kernel_l0() as u64
 }
 
-/// Переключить TTBR0 и выполнить isb. Код/стек ядра identity-отображены
-/// в любом адресном пространстве, поэтому менять TTBR0 можно на ходу.
+/// Switch TTBR0 and execute isb. Kernel code/stack are identity-mapped
+/// in any address space, so TTBR0 can be changed on the fly.
 pub fn activate_ttbr0(value: u64) {
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) };
 }
@@ -142,7 +142,7 @@ fn dsb_ishst() {
     unsafe { asm!("dsb ishst", options(nostack)) };
 }
 
-/// Отобразить страницу 4 KiB. Вызывать при удержанном PT_LOCK.
+/// Map a 4 KiB page. Call with PT_LOCK held.
 pub fn map_page(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), MapError> {
     if (va | pa) & (PAGE_SIZE - 1) != 0 {
         return Err(MapError::Misaligned);
@@ -157,7 +157,7 @@ pub fn map_page(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), MapErr
     Ok(())
 }
 
-/// Отобразить блок 2 MiB.
+/// Map a 2 MiB block.
 pub fn map_block_2m(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), MapError> {
     if (va | pa) & (config::BLOCK_2M - 1) != 0 {
         return Err(MapError::Misaligned);
@@ -173,9 +173,9 @@ pub fn map_block_2m(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), Ma
     Ok(())
 }
 
-/// Изменить атрибуты уже отображённой страницы, сохранив физический адрес.
-/// Возвращает прежний дескриптор или `None`, если страница не отображена.
-/// TLB сбрасывает вызывающий.
+/// Change the attributes of an already mapped page, preserving the physical address.
+/// Returns the previous descriptor or `None` if the page is not mapped.
+/// The caller flushes the TLB.
 pub fn set_attr(l0: usize, va: usize, attr: u64) -> Option<u64> {
     let t3 = walk_to_l3(l0, va, false).ok()?;
     let i = idx(va, 3);
@@ -188,8 +188,8 @@ pub fn set_attr(l0: usize, va: usize, attr: u64) -> Option<u64> {
     Some(e)
 }
 
-/// Снять отображение страницы; возвращает прежний дескриптор.
-/// TLB сбрасывает вызывающий.
+/// Unmap a page; returns the previous descriptor.
+/// The caller flushes the TLB.
 pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {
     let t3 = walk_to_l3(l0, va, false).ok()?;
     let i = idx(va, 3);
@@ -202,7 +202,7 @@ pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {
     Some(e)
 }
 
-/// VA -> (PA, дескриптор); понимает блоки L1/L2 и страницы L3.
+/// VA -> (PA, descriptor); handles L1/L2 blocks and L3 pages.
 pub fn translate(l0: usize, va: usize) -> Option<(usize, u64)> {
     let mut t = l0 as *const u64;
     for level in 0..4 {
@@ -242,12 +242,12 @@ pub fn tlb_flush_asid(asid: u16) {
     unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) v, options(nostack)) };
 }
 
-// ---------- Инициализация ----------
+// ---------- Initialization ----------
 
-/// Построить таблицы ядра. `ram` — отображаемая RAM (без no-map регионов),
-/// `devices` — MMIO, нужное сразу (например консоль).
+/// Build the kernel tables. `ram` — RAM to map (without no-map regions),
+/// `devices` — MMIO needed immediately (for example the console).
 pub fn init(ram: &[Range], devices: &[Range]) -> Result<(), MapError> {
-    // 6–8 GiB RAM на SM6375 всё ещё должна помещаться в identity-окно.
+    // 6–8 GiB of RAM on SM6375 must still fit within the identity window.
     for r in ram.iter().chain(devices.iter()) {
         if r.end > config::USER_VA_BASE || r.end <= r.start {
             return Err(MapError::OutOfRange);
@@ -257,8 +257,8 @@ pub fn init(ram: &[Range], devices: &[Range]) -> Result<(), MapError> {
     let l0 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     let l1 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     wr(l0 as *mut u64, 0, l1 as u64 | PTE_TABLE);
-    // L2-таблицы для общих слотов создаются заранее: все адресные пространства
-    // копируют эти L1-записи, поэтому позднейшие правки идут только в общие L2/L3.
+    // L2 tables for the shared slots are created in advance: all address spaces
+    // copy these L1 entries, so later edits go only into the shared L2/L3.
     for i in 0..config::KERNEL_L1_SLOTS {
         let l2 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
         wr(l1 as *mut u64, i, l2 as u64 | PTE_TABLE);
@@ -312,17 +312,17 @@ fn map_device_locked(l0: usize, pa: usize, size: usize) -> Result<(), MapError> 
     Ok(())
 }
 
-/// Identity-отображение MMIO как Device-nGnRnE (вызывать до probe драйвера).
+/// Identity-map MMIO as Device-nGnRnE (call before driver probing).
 pub fn map_device(pa: usize, size: usize) -> Result<(), MapError> {
     let _g = PT_LOCK.lock();
     map_device_locked(kernel_l0(), pa, size)
 }
 
-/// Включить MMU на текущем CPU (используется и вторичными ядрами).
+/// Enable the MMU on the current CPU (also used by secondary cores).
 pub fn enable_on_this_cpu(flush: bool) {
     let l0 = kernel_l0();
     if flush {
-        // Данные могли писаться при выключенных кэшах: сбросить кэш образа и таблиц.
+        // Data may have been written with caches off: flush the image and table caches.
         let img = kernel_image();
         cache::clean_inval_dcache_range(img.start, img.end);
         let span = pmm::bump_span();
@@ -338,8 +338,8 @@ pub fn enable_on_this_cpu(flush: bool) {
     // M | SA | SA0 | C | I | WXN
     let mut sctlr_set: u64 = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 2) | (1 << 12) | (1 << 19);
     if config::HARDEN_PAN {
-        // ID_AA64MMFR1_EL1.PAN[23:20] != 0 => FEAT_PAN. SPAN=1 заставляет
-        // аппаратуру выставлять PSTATE.PAN при входе в EL1 из EL0.
+        // ID_AA64MMFR1_EL1.PAN[23:20] != 0 => FEAT_PAN. SPAN=1 makes
+        // the hardware set PSTATE.PAN on entry to EL1 from EL0.
         let mmfr1: u64;
         unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack)) };
         if (mmfr1 >> 20) & 0xf != 0 {
@@ -372,10 +372,10 @@ pub fn enable_on_this_cpu(flush: bool) {
     }
 }
 
-/// Сделать физическую страницу недоступной в kernel identity mapping —
-/// guard-страница под стеком потока. При необходимости разбивает 2 MiB блок
-/// на таблицу 4 KiB страниц. Сама страница остаётся выделенной PMM (иначе
-/// она могла бы быть отдана процессу и снова замаплена по этому VA).
+/// Make a physical page inaccessible in the kernel identity mapping —
+/// a guard page under a thread stack. Splits a 2 MiB block into a table of
+/// 4 KiB pages if necessary. The page itself remains allocated by the PMM
+/// (otherwise it could be handed to a process and mapped again at this VA).
 pub fn guard_kernel_page(pa: usize) -> Result<(), MapError> {
     if pa & (PAGE_SIZE - 1) != 0 {
         return Err(MapError::Misaligned);
@@ -389,7 +389,7 @@ pub fn guard_kernel_page(pa: usize) -> Result<(), MapError> {
     let l3 = if e2 & 3 == 3 {
         (e2 & ADDR_MASK) as *mut u64
     } else if e2 & 3 == 1 {
-        // Разбить 2 MiB блок на 512 страниц.
+        // Split the 2 MiB block into 512 pages.
         let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
         let base = (e2 & ADDR_MASK) as usize;
         for k in 0..512 {
@@ -408,7 +408,7 @@ pub fn guard_kernel_page(pa: usize) -> Result<(), MapError> {
     Ok(())
 }
 
-/// Восстановить identity mapping guard-страницы перед возвратом её в PMM.
+/// Restore the identity mapping of a guard page before returning it to the PMM.
 pub fn unguard_kernel_page(pa: usize) -> Result<(), MapError> {
     if pa & (PAGE_SIZE - 1) != 0 {
         return Err(MapError::Misaligned);
@@ -430,14 +430,14 @@ pub fn is_enabled() -> bool {
     s & 1 != 0
 }
 
-/// Включён ли SPAN (PSTATE.PAN выставляется на входе в EL1).
+/// Whether SPAN is enabled (PSTATE.PAN is set on entry to EL1).
 pub fn pan_enabled() -> bool {
     let s: u64;
     unsafe { asm!("mrs {}, sctlr_el1", out(reg) s, options(nomem, nostack)) };
     s & (1 << 23) != 0
 }
 
-/// Дамп обхода таблиц для VA (используется обработчиком исключений).
+/// Dump the page-table walk for a VA (used by the exception handler).
 pub fn dump_va(va: usize) {
     if !is_enabled() {
         emergency_println!("page tables: MMU off");

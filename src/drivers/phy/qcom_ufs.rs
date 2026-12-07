@@ -1,9 +1,9 @@
-//! Qualcomm UFS PHY QMP v4 (Yupik) для SM6375/veux.
+//! Qualcomm UFS PHY QMP v4 (Yupik) for SM6375/veux.
 //!
-//! Калибровочные таблицы сгенерированы из
-//! `drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-yupik.h` (GPL-2.0) из stock
-//! kernel source. Последовательность повторяет `ufs_qcom_phy_qmp_v4_phy_calibrate`:
-//! SW reset → таблица → SERDES start → poll PCS_READY.
+//! Calibration tables are generated from
+//! `drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-yupik.h` (GPL-2.0) from the stock
+//! kernel source. The sequence follows `ufs_qcom_phy_qmp_v4_phy_calibrate`:
+//! SW reset → table → SERDES start → poll PCS_READY.
 use super::qcom_ufs_qmp_v4_yupik as regs;
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
@@ -66,8 +66,8 @@ fn pcs_ready(mmio: &Mmio) -> bool {
     false
 }
 
-/// Инициализировать PHY: rate A (non-G4) + опционально rate B.
-/// `g4` соответствует `limit-phy-submode`; на veux он равен 0.
+/// Initialize the PHY: rate A (non-G4) + optionally rate B.
+/// `g4` corresponds to `limit-phy-submode`; on veux it is 0.
 pub fn calibrate(g4: bool, rate_b: bool) -> bool {
     let Some(mut p) = *PHY.lock() else {
         return false;
@@ -78,7 +78,7 @@ pub fn calibrate(g4: bool, rate_b: bool) -> bool {
 
     if g4 {
         write_table(&mmio, regs::PHY_CAL_TABLE_RATE_A);
-        // 1 lane — вторая таблица не нужна.
+        // 1 lane — the second table is not needed.
     } else {
         write_table(&mmio, regs::PHY_CAL_TABLE_RATE_A_NO_G4);
     }
@@ -90,7 +90,7 @@ pub fn calibrate(g4: bool, rate_b: bool) -> bool {
 
     start_serdes(&mmio);
     let ok = pcs_ready(&mmio);
-    // Включить RX LineCfg.
+    // Enable RX LineCfg.
     let v = mmio.r32(regs::UFS_PHY_LINECFG_DISABLE) & !(1 << 1);
     mmio.w32(regs::UFS_PHY_LINECFG_DISABLE, v);
 

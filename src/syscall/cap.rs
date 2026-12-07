@@ -1,9 +1,9 @@
-//! Capability и IPC системные вызовы (этап 7).
+//! Capability and IPC system calls (stage 7).
 //!
-//! Обёртки над ядро: создание/закрытие endpoint, dup/mint/transfer/revoke,
-//! send/recv/call/reply. Сообщения — массив u64 (`badge`, `len`, `words`);
-//! копия в/из пользовательской памяти — через `read_user`/`write_user` процесса,
-//! поэтому ядро не читает/не пишет по «сырому» адресу.
+//! Wrappers over the kernel: endpoint create/close, dup/mint/transfer/revoke,
+//! send/recv/call/reply. Messages are a u64 array (`badge`, `len`, `words`);
+//! copies to/from user memory go through the process's `read_user`/`write_user`,
+//! so the kernel never reads/writes a "raw" address.
 
 use super::{abi, SysResult};
 use crate::cap::cspace::Handle;
@@ -13,7 +13,7 @@ use crate::cap::Rights;
 use crate::config;
 use crate::syscall::proc;
 
-/// `wait` → `Wait`: 0 = Poll, 1 = Forever, >= 2 = Ticks (таймаут).
+/// `wait` → `Wait`: 0 = Poll, 1 = Forever, >= 2 = Ticks (timeout).
 fn wait_of(v: u64) -> Wait {
     if v == 0 {
         Wait::Poll
@@ -24,7 +24,7 @@ fn wait_of(v: u64) -> Wait {
     }
 }
 
-/// Прочитать `n` u64 из пользовательской памяти в массив ядра.
+/// Read `n` u64s from user memory into a kernel array.
 fn read_words(pid: u16, va: usize, n: usize, out: &mut [u64; config::IPC_MSG_WORDS]) -> SysResult<()> {
     let mut bytes = [0u8; 8 * config::IPC_MSG_WORDS];
     if n > config::IPC_MSG_WORDS {
@@ -39,7 +39,7 @@ fn read_words(pid: u16, va: usize, n: usize, out: &mut [u64; config::IPC_MSG_WOR
     Ok(())
 }
 
-/// Записать `n` u64 из массива ядра в пользовательскую память.
+/// Write `n` u64s from a kernel array to user memory.
 fn write_words(pid: u16, va: usize, n: usize, w: &[u64; config::IPC_MSG_WORDS]) -> SysResult<()> {
     let mut bytes = [0u8; 8 * config::IPC_MSG_WORDS];
     for i in 0..n {
@@ -51,21 +51,21 @@ fn write_words(pid: u16, va: usize, n: usize, w: &[u64; config::IPC_MSG_WORDS]) 
 
 // ---------- endpoint ----------
 
-/// Создать endpoint capability в текущем процессе.
+/// Create an endpoint capability in the current process.
 pub fn endpoint_create(rights: Rights) -> SysResult<Handle> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.create_endpoint(rights))
 }
 
-/// Закрыть endpoint capability.
+/// Close an endpoint capability.
 pub fn endpoint_close(handle: u32) -> SysResult<()> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.close_endpoint(Handle(handle)))
 }
 
-// ---------- port (асинхронная очередь) ----------
+// ---------- port (asynchronous queue) ----------
 
-/// Создать port в текущем процессе.
+/// Create a port in the current process.
 pub fn port_create(rights: Rights) -> SysResult<Handle> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.create_port(rights))
@@ -105,9 +105,9 @@ pub fn port_pending(handle: u32) -> SysResult<usize> {
     proc::with_sys(pid, |p| p.port_pending(Handle(handle)))
 }
 
-// ---------- notification (уведомления/события) ----------
+// ---------- notification (notifications/events) ----------
 
-/// Создать объект-уведомление.
+/// Create a notification object.
 pub fn notify_create(rights: Rights) -> SysResult<Handle> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.create_notification(rights))
@@ -127,7 +127,7 @@ pub fn notify_wait(handle: u32, mask: u64, wait: u64) -> SysResult<u64> {
 
 // ---------- cap_info ----------
 
-/// Сведения о capability. Формат — шесть u64:
+/// Capability information. Format — six u64s:
 /// `[type, rights, badge, epoch, refs, object_id]`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -179,7 +179,7 @@ fn object_type_id(ty: object::ObjType) -> u64 {
 
 // ---------- IPC: send / recv / call / reply ----------
 
-/// Отправить сообщение через endpoint.
+/// Send a message through an endpoint.
 pub fn send(handle: u32, words: u64, buf_va: u64, wait: u64) -> SysResult<()> {
     let h = Handle(handle);
     let n = words as usize;
@@ -193,8 +193,8 @@ pub fn send(handle: u32, words: u64, buf_va: u64, wait: u64) -> SysResult<()> {
     Ok(())
 }
 
-/// Принять сообщение. Пишет `min(m.len, buf_len)` слов в `buf_va`, возвращает
-/// число переданных слов (0 — при ошибке/пустом сообщении).
+/// Receive a message. Writes `min(m.len, buf_len)` words to `buf_va`, returns
+/// the number of words transferred (0 — on error/empty message).
 pub fn recv(handle: u32, wait: u64, buf_va: u64, buf_len: u64) -> SysResult<usize> {
     let h = Handle(handle);
     let n = buf_len as usize;
@@ -208,8 +208,8 @@ pub fn recv(handle: u32, wait: u64, buf_va: u64, buf_len: u64) -> SysResult<usiz
     Ok(cnt)
 }
 
-/// Запрос-ответ: отправить сообщение и дождаться reply, записать reply в
-/// `buf_va`, вернуть число переданных слов (0 — при ошибке).
+/// Request-reply: send a message and wait for the reply, write the reply to
+/// `buf_va`, return the number of words transferred (0 — on error).
 pub fn call(handle: u32, words: u64, buf_va: u64, wait: u64) -> SysResult<usize> {
     let h = Handle(handle);
     let n = words as usize;
@@ -225,7 +225,7 @@ pub fn call(handle: u32, words: u64, buf_va: u64, wait: u64) -> SysResult<usize>
     Ok(cnt)
 }
 
-/// Ответить на последний принятый `call` текущего потока.
+/// Reply to the current thread's last received `call`.
 pub fn reply(words: u64, buf_va: u64) -> SysResult<()> {
     let n = words as usize;
     if n > config::IPC_MSG_WORDS {
@@ -240,25 +240,25 @@ pub fn reply(words: u64, buf_va: u64) -> SysResult<()> {
 
 // ---------- capability ----------
 
-/// Дублировать capability.
+/// Duplicate a capability.
 pub fn cap_dup(handle: u32, rights: u64) -> SysResult<Handle> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.cap_dup(Handle(handle), Rights(rights as u32)))
 }
 
-/// Создать capability с чужим badge.
+/// Create a capability with a different badge.
 pub fn cap_mint(handle: u32, rights: u64, badge: u64) -> SysResult<Handle> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.cap_mint(Handle(handle), Rights(rights as u32), badge))
 }
 
-/// Отозвать все другие capability на объект.
+/// Revoke all other capabilities for the object.
 pub fn cap_revoke(handle: u32) -> SysResult<()> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     proc::with_sys(pid, |p| p.cap_revoke(Handle(handle)))
 }
 
-/// Передать capability в CSpace другого процесса.
+/// Transfer a capability into another process's CSpace.
 pub fn cap_transfer(handle: u32, dst_pid: u64, rights: u64, mv: u64) -> SysResult<()> {
     let src_pid = proc::current().ok_or(abi::ESRCH)?;
     if dst_pid >= config::MAX_PROCESSES as u64 {

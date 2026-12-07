@@ -1,4 +1,4 @@
-//! Небольшой helper для MMIO-регистров драйверов.
+//! Small helper for driver MMIO registers.
 use crate::mm::mmu;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -9,7 +9,7 @@ pub struct Mmio {
 }
 
 impl Mmio {
-    /// Замапить окно как Device-nGnRnE.
+    /// Map the window as Device-nGnRnE.
     pub fn map(base: usize, size: usize) -> Option<Self> {
         let size = size.max(0x1000);
         mmu::map_device(base, size).ok()?;

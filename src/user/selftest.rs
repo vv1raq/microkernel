@@ -1,5 +1,5 @@
-//! Самотест EL0: запуск пользовательского образа, demand paging, mmap, shm,
-//! futex, exit и уничтожение процесса по page fault.
+//! EL0 self-test: launch the user image, demand paging, mmap, shm,
+//! futex, exit, and process destruction on page fault.
 use super::spawn;
 use crate::cap::object;
 use crate::kprintln;
@@ -24,7 +24,7 @@ pub fn run() -> bool {
     let (_, free0) = pmm::stats();
     let objs0 = object::live_count();
 
-    // ---- нормальный прогон: стек, mmap, shm, futex, exit(0) ----
+    // ---- normal run: stack, mmap, shm, futex, exit(0) ----
     match spawn(0) {
         Ok((pid, tid)) => {
             let code = sched::join(tid, 500);
@@ -42,7 +42,7 @@ pub fn run() -> bool {
         }
     }
 
-    // ---- обращение к unmapped VA: должен погибнуть только процесс ----
+    // ---- access to unmapped VA: only the process must die ----
     match spawn(1) {
         Ok((pid, tid)) => {
             let code = sched::join(tid, 500);
@@ -64,7 +64,7 @@ pub fn run() -> bool {
         }
     }
 
-    // ---- SIGSEGV доставляется в обработчик (exit code 42) ----
+    // ---- SIGSEGV is delivered to the handler (exit code 42) ----
     match spawn(8) {
         Ok((pid, tid)) => {
             let code = sched::join(tid, 500);

@@ -9,7 +9,7 @@ QEMU_COMMON := -cpu cortex-a72 -smp 8 -m 512M -kernel $(BIN)
 PYTHON       ?= python3
 MKBOOTIMG    := tools/mkbootimg/mkbootimg.py
 UNPACK_BOOT  := tools/mkbootimg/unpack_bootimg.py
-# Ядро Linux arm64 Image загружается по 0x80000000 с text_offset 0x80000.
+# The arm64 Linux kernel Image is loaded at 0x80000000 with text_offset 0x80000.
 SM6375_LOAD_BASE ?= 0x80080000
 STOCK_BOOT   ?= stock-boot.img
 BOOT_OUT     ?= boot-sm6375.img
@@ -37,7 +37,7 @@ build:
 run: build
 	$(QEMU) -machine virt,gic-version=3 $(QEMU_COMMON) -nographic
 
-# virtio-mmio disk: удобно для тестов блочного слоя и простой ФС.
+# virtio-mmio disk: handy for testing the block layer and a simple FS.
 run-disk: build disk
 	$(QEMU) -machine virt,gic-version=3 $(QEMU_COMMON) \
 		-drive if=none,file=$(QEMU_DISK),format=raw,id=hd0 \
@@ -46,12 +46,12 @@ run-disk: build disk
 run-el2: build
 	$(QEMU) -machine virt,gic-version=3,virtualization=on $(QEMU_COMMON) -nographic
 
-# Разобрать stock boot.img (ramdisk нужен для пересборки).
+# Unpack the stock boot.img (the ramdisk is needed for repacking).
 unpack-boot: $(STOCK_BOOT)
 	$(PYTHON) $(UNPACK_BOOT) --boot_img $(STOCK_BOOT) --out $(STOCK_DIR)
 
-# Упаковать kernel.bin в boot.img с заголовком v3.
-# Сборка делается отдельным make с LOAD_BASE, чтобы не менять QEMU-образ.
+# Pack kernel.bin into boot.img with a v3 header.
+# The build is done by a separate make with LOAD_BASE so the QEMU image is not changed.
 bootimg:
 	$(MAKE) build LOAD_BASE=$(SM6375_LOAD_BASE)
 	@if [ ! -f "$(RAMDISK)" ]; then \

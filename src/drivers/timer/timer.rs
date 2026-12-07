@@ -1,4 +1,4 @@
-//! ARM Generic Timer: физический таймер EL1 (CNTP), тик SCHED_HZ.
+//! ARM Generic Timer: physical EL1 timer (CNTP), tick at SCHED_HZ.
 #![allow(dead_code)]
 use crate::config;
 use core::arch::asm;
@@ -20,9 +20,9 @@ pub fn freq() -> u64 {
     f
 }
 
-/// Проверить CNTFRQ_EL0. Прошивка обязана его задать; если регистр равен
-/// нулю (некоторые загрузчики/эмуляторы), ставим безопасное значение 24 МГц,
-/// иначе расчёты тиков и `clock_gettime` делят на ноль.
+/// Check CNTFRQ_EL0. Firmware must set it; if the register is zero
+/// (some bootloaders/emulators), set a safe value of 24 MHz, otherwise tick
+/// calculations and `clock_gettime` would divide by zero.
 pub fn ensure_freq() -> u64 {
     let mut f = freq();
     if f == 0 {
@@ -45,19 +45,19 @@ pub fn uptime_ms() -> u64 {
     counter() / (freq() / 1000).max(1)
 }
 
-/// Время с момента старта в наносекундах (по CNTPCT).
+/// Time since start in nanoseconds (from CNTPCT).
 pub fn uptime_ns() -> u128 {
     let c = counter() as u128;
     let f = freq().max(1) as u128;
     c * 1_000_000_000 / f
 }
 
-/// Период одного тика планировщика в наносекундах.
+/// Period of one scheduler tick in nanoseconds.
 pub fn tick_ns() -> u64 {
     1_000_000_000 / config::SCHED_HZ.max(1) as u64
 }
 
-/// Запустить периодический тик на текущем ядре (PPI включается в GIC отдельно).
+/// Start the periodic tick on the current core (the PPI is enabled separately in the GIC).
 pub fn init_cpu() {
     let interval = freq() / config::SCHED_HZ as u64;
     INTERVAL.store(interval, Ordering::Relaxed);
@@ -67,7 +67,7 @@ pub fn init_cpu() {
     }
 }
 
-/// Перевзвести таймер (вызывается из обработчика прерывания).
+/// Rearm the timer (called from the interrupt handler).
 #[inline]
 pub fn rearm() {
     let interval = INTERVAL.load(Ordering::Relaxed);

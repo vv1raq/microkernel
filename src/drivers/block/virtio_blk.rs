@@ -1,8 +1,8 @@
 //! virtio-mmio block driver (modern + legacy transports).
 //!
-//! Спецификация virtio 1.2, split virtqueue, один request за раз.
-//! Очередь и bounce-буфер лежат в физически непрерывных страницах PMM
-//! (identity mapping, поэтому PA == VA).
+//! virtio 1.2 specification, split virtqueue, one request at a time.
+//! The queue and bounce buffer live in physically contiguous PMM pages
+//! (identity mapping, so PA == VA).
 use super::{BlockDevice, MAX_SECTORS_PER_REQ, SECTOR_SIZE};
 use crate::mm::{mmu, pmm};
 use core::ptr::{read_volatile, write_volatile};
@@ -49,13 +49,13 @@ const VIRTQ_DESC_F_WRITE: u16 = 2;
 
 const QSIZE: usize = 8;
 const DESC_OFF: usize = 0x000;
-// Modern transport: произвольные адреса из регистров.
+// Modern transport: arbitrary addresses from the registers.
 const AVAIL_OFF: usize = 0x100;
 const USED_OFF: usize = 0x200;
 const HDR_OFF: usize = 0x300;
 const ST_OFF: usize = 0x310;
-// Legacy transport: desc | avail (сразу после desc) | used (на границе
-// QUEUE_ALIGN). Поэтому очередь занимает две страницы.
+// Legacy transport: desc | avail (right after desc) | used (on a
+// QUEUE_ALIGN boundary). The queue therefore spans two pages.
 const LEGACY_AVAIL_OFF: usize = 0x080;
 const LEGACY_USED_OFF: usize = 0x1000;
 const LEGACY_HDR_OFF: usize = 0x200;
@@ -102,7 +102,7 @@ impl VirtioBlk {
         unsafe { write_volatile((self.base + off) as *mut u32, v) }
     }
 
-    /// Проверить magic/device_id и проинициализировать транспорт.
+    /// Check the magic/device_id and initialize the transport.
     pub fn probe(base: usize, size: usize) -> Option<Self> {
         if size < 0x100 {
             return None;
@@ -118,7 +118,7 @@ impl VirtioBlk {
         if device != DEV_BLOCK || (version != 1 && version != 2) {
             return None;
         }
-        // Две страницы: legacy-очередь кладёт used-ring на границу 4K.
+        // Two pages: the legacy queue places the used ring on a 4K boundary.
         let q = pmm::alloc_contiguous(2, 1)?;
         let data = pmm::alloc_contiguous(MAX_SECTORS_PER_REQ, 1)?;
         let mut d = Self {
@@ -136,7 +136,7 @@ impl VirtioBlk {
             pmm::free_contiguous(data, MAX_SECTORS_PER_REQ);
             return None;
         }
-        // virtio-blk config: capacity (u64 LE) в 512-байтных секторах.
+        // virtio-blk config: capacity (u64 LE) in 512-byte sectors.
         let lo = unsafe { read_volatile((base + CONFIG) as *const u32) };
         let hi = unsafe { read_volatile((base + CONFIG + 4) as *const u32) };
         d.capacity = ((hi as u64) << 32) | lo as u64;
@@ -162,7 +162,7 @@ impl VirtioBlk {
 
     fn setup(&mut self) -> bool {
         self.status(0);
-        // Ждём сброса (0).
+        // Wait for the reset (0).
         for _ in 0..100_000 {
             if self.r(STATUS) == 0 {
                 break;
@@ -172,8 +172,8 @@ impl VirtioBlk {
         self.status(STATUS_ACK);
         self.status(STATUS_ACK | STATUS_DRIVER);
 
-        // Принимаем только базовые возможности (без INDIRECT/EVENT_IDX).
-        // Для modern-транспорта обязателен VIRTIO_F_VERSION_1 (bit 32).
+        // Accept only the basic features (no INDIRECT/EVENT_IDX).
+        // The modern transport requires VIRTIO_F_VERSION_1 (bit 32).
         self.w(DEVICE_FEATURES_SEL, 0);
         let feat_lo = self.r(DEVICE_FEATURES);
         self.w(DEVICE_FEATURES_SEL, 1);
@@ -232,7 +232,7 @@ impl VirtioBlk {
         unsafe { read_volatile((self.used() + 2) as *const u16) }
     }
 
-    /// Один запрос: буфер уже в bounce-странице, len <= 4096.
+    /// One request: the buffer is already in the bounce page, len <= 4096.
     fn request(&mut self, write: bool, lba: u64, len: usize) -> Result<(), &'static str> {
         if len == 0 || len > MAX_SECTORS_PER_REQ * SECTOR_SIZE || len > 4096 {
             return Err("bad length");
@@ -273,7 +273,7 @@ impl VirtioBlk {
         }
         fence(Ordering::SeqCst);
         self.last_used = self.used_idx();
-        // Ack interrupt status (мы не включали IRQ, но транспорт мог выставить).
+        // Ack interrupt status (we did not enable IRQs, but the transport may have raised it).
         let is = self.r(INTERRUPT_STATUS);
         if is != 0 {
             self.w(INTERRUPT_ACK, is);

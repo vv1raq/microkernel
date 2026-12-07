@@ -1,4 +1,4 @@
-//! Самотест планировщика: запускается в потоке ядра "ktest".
+//! Scheduler selftest: runs in the "ktest" kernel thread.
 use super::{sched, smp};
 use crate::config;
 use crate::kprintln;
@@ -57,7 +57,7 @@ pub extern "C" fn ktest_main(_: usize) {
     let dt = sched::ticks() - t0;
     check!(ok, dt >= 10 && dt < 30, "sleep_ticks(10) wakes on time");
 
-    // параллельные потоки
+    // parallel threads
     let n = (online * 2).max(2);
     let mut tids = [0usize; 2 * config::MAX_CPUS];
     let mut spawned = 0;
@@ -82,7 +82,7 @@ pub extern "C" fn ktest_main(_: usize) {
     if online > 1 {
         check!(ok, mask.count_ones() > 1, "threads ran on more than one CPU (SMP)");
     }
-    // Per-CPU время: каждый online CPU должен обработать хотя бы один тик.
+    // Per-CPU time: every online CPU must handle at least one tick.
     let mut per_cpu = true;
     for i in 0..smp::cpu_count() {
         if smp::cpu_state(i).online.load(Ordering::Acquire) && smp::cpu_ticks(i) == 0 {
@@ -91,7 +91,7 @@ pub extern "C" fn ktest_main(_: usize) {
     }
     check!(ok, per_cpu, "per-CPU tick accounting");
 
-    // block / wake / наследование приоритета
+    // block / wake / priority inheritance
     match sched::spawn("blocker", blocker, 0, 2) {
         None => check!(ok, false, "spawn blocker"),
         Some(t) => {
@@ -107,7 +107,7 @@ pub extern "C" fn ktest_main(_: usize) {
         }
     }
 
-    // Маршрутизация IRQ в поток (без реального источника: deliver вручную).
+    // IRQ routing to a thread (no real source: deliver manually).
     {
         use crate::drivers::irq_route;
         let irq = 250u32;
@@ -126,17 +126,17 @@ pub extern "C" fn ktest_main(_: usize) {
     kprintln!("  ticks={} context switches={}", ticks, switches);
     kprintln!("{}", if ok { "stage 3 selftest PASSED" } else { "stage 3 selftest FAILED" });
 
-    // этап 4: capabilities и объекты ядра (нужен работающий планировщик)
+    // stage 4: capabilities and kernel objects (needs a working scheduler)
     if !crate::cap::selftest::run() {
         kprintln!("stage 4 (capabilities) selftest FAILED");
     }
 
-    // этап 5: svc-системные вызовы, shm и futex
+    // stage 5: svc syscalls, shm and futex
     if !crate::syscall::selftest::run() {
         kprintln!("stage 5 (svc/shm/futex) selftest FAILED");
     }
 
-    // этап 6-7: вход в EL0, demand paging, mmap/write/exit, IPC/capability syscalls
+    // stage 6-7: entry to EL0, demand paging, mmap/write/exit, IPC/capability syscalls
     if !crate::user::selftest::run() {
         kprintln!("stage 6/7 (EL0) selftest FAILED");
     }

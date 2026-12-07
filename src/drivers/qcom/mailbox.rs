@@ -1,8 +1,8 @@
 //! Mailbox IPCC (Inter-Processor Communication Controller).
 //!
-//! IPCC используется для обмена с ADSP/CDSP/MPSS/WCN. Полный протокол
-//! (mbox channels, signal bits) строится поверх регистров; здесь найден и
-//! замаплен контроллер, реализован raw send/recv по каналу.
+//! IPCC is used to communicate with ADSP/CDSP/MPSS/WCN. The full protocol
+//! (mbox channels, signal bits) is built on top of the registers; here the
+//! controller is found and mapped, and raw send/recv over a channel is implemented.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -44,7 +44,7 @@ pub fn count() -> usize {
     CTRL.lock().iter().filter(|c| c.is_some()).count()
 }
 
-/// Raw-запись в регистр IPCC (смещение задаёт протокол канала).
+/// Raw write to an IPCC register (the offset is defined by the channel protocol).
 pub fn write_reg(off: usize, v: u32) {
     if let Some(c) = CTRL.lock().iter().flatten().copied().next() {
         c.mmio.w32(off, v);

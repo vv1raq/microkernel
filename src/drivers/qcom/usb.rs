@@ -1,7 +1,7 @@
 //! USB: DWC3 controller + QMP/HS PHY.
 //!
-//! Реализовано обнаружение, маппинг и чтение идентификаторов DWC3, включение
-//! PHY. Gadget/host роль, xHCI/UDC и class-драйверы — следующий этап.
+//! Discovery, mapping and reading of the DWC3 identifiers, and PHY
+//! enable are implemented. Gadget/host role, xHCI/UDC and class drivers are the next stage.
 use crate::drivers::mmio::Mmio;
 use crate::drivers::qcom::phy;
 use crate::fdt::Fdt;
@@ -57,7 +57,7 @@ pub fn first() -> Option<Dwc3> {
     CTRL.lock().iter().flatten().copied().next()
 }
 
-/// Есть ли контроллер и включены ли оба PHY.
+/// Whether a controller is present and both PHYs are enabled.
 pub fn ready() -> bool {
     first().map_or(false, |d| d.phy_ready)
 }

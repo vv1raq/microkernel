@@ -1,8 +1,8 @@
-//! Маскирование IRQ на текущем ядре.
+//! IRQ masking on the current CPU.
 #![allow(dead_code)]
 use core::arch::asm;
 
-/// Замаскировать IRQ и вернуть прежнее значение DAIF.
+/// Mask IRQs and return the previous DAIF value.
 #[inline]
 pub fn irq_save() -> u64 {
     let d: u64;

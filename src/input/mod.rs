@@ -1,7 +1,7 @@
-//! Input-подсистема: очередь touch-событий.
+//! Input subsystem: queue of touch events.
 pub mod touch;
 
-/// Формат события для EL0 (`SYS_INPUT_READ`).
+/// Event format for EL0 (`SYS_INPUT_READ`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct TouchEvent {
@@ -9,7 +9,7 @@ pub struct TouchEvent {
     pub y: u32,
     pub pressure: u32,
     pub id: u32,
-    /// 1 — касание, 0 — отпускание.
+    /// 1 — touch, 0 — release.
     pub down: u32,
     pub reserved: u32,
 }

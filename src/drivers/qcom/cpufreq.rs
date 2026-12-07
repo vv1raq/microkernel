@@ -1,8 +1,8 @@
 //! CPU frequency: Qualcomm EPSS (Energy Performance State Scaling).
 //!
-//! EPSS предоставляет performance states через MMIO. Реализовано обнаружение
-//! доменов и чтение версии; OPP-таблицы и переключение частоты появятся после
-//! интеграции с clock framework и thermal.
+//! EPSS provides performance states via MMIO. Domain discovery and version
+//! reading are implemented; OPP tables and frequency switching will come after
+//! integration with the clock framework and thermal.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;

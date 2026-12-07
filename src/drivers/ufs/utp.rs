@@ -1,9 +1,9 @@
 //! UFSHCI 2.x UTP/SCSI transport.
 //!
-//! Регистры и структуры взяты из stock `drivers/scsi/ufs/ufshci.h` и
-//! `ufshcd.c`: UTRL/UTRD, Command UPIU, PRDT. Поддерживается один outstanding
-//! request (синхронный API), одного PRDT-сегмента достаточно для 4 KiB bounce
-//! buffer. Это покрывает EXT2/rootfs чтение и запись небольшими блоками.
+//! The registers and structures are taken from stock `drivers/scsi/ufs/ufshci.h` and
+//! `ufshcd.c`: UTRL/UTRD, Command UPIU, PRDT. A single outstanding
+//! request is supported (synchronous API), and one PRDT segment is enough for the 4 KiB bounce
+//! buffer. This covers EXT2/rootfs reads and writes in small blocks.
 use crate::drivers::mmio::Mmio;
 use crate::mm::pmm;
 use crate::drivers::timer;
@@ -178,8 +178,8 @@ impl UfsHci {
     }
 }
 
-/// Инициализация контроллера и link startup. UFS host использует один
-/// bounce-буфер 4 KiB; большие запросы делятся на части.
+/// Controller initialization and link startup. The UFS host uses a single
+/// 4 KiB bounce buffer; large requests are split into parts.
 pub fn init(base: usize, size: usize) -> Option<UfsHci> {
     let mmio = Mmio::map(base, size)?;
     let cap = mmio.r32(REG_CAP);
@@ -207,7 +207,7 @@ pub fn init(base: usize, size: usize) -> Option<UfsHci> {
     if !hci.uic(UIC_LINK_STARTUP, 0, 0, 0) {
         return None;
     }
-    // NOP OUT проверяет UTRL/UPIU.
+    // NOP OUT checks UTRL/UPIU.
     let mut nop = [0u8; 32];
     UfsHci::put_upiu_header(&mut nop, UPIU_TRANSACTION_NOP_OUT, UPIU_FLAGS_NONE, 0, 0);
     if hci.send(0, &nop, 0, 0, 0).is_err() {

@@ -1,4 +1,4 @@
-//! Clock controllers (GCC/DISPCC/GPUCC) и generic branch gating.
+//! Clock controllers (GCC/DISPCC/GPUCC) and generic branch gating.
 use crate::config;
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
@@ -22,7 +22,7 @@ const MAX_CTRL: usize = 8;
 
 static CONTROLLERS: SpinLock<[Option<ClockController>; MAX_CTRL]> = SpinLock::new([None; MAX_CTRL]);
 
-/// Найти clock controllers по compatible. Возвращает число найденных.
+/// Find clock controllers by compatible. Returns the number found.
 pub fn probe(fdt: &Fdt) -> usize {
     let mut found = [None; MAX_CTRL];
     let mut n = 0usize;
@@ -36,7 +36,7 @@ pub fn probe(fdt: &Fdt) -> usize {
             }
         }
     };
-    // FDT helper возвращает первый узел; для GCC/DISPCC/GPUCC этого достаточно.
+    // The FDT helper returns the first node; for GCC/DISPCC/GPUCC that is enough.
     visit("qcom,blair-gcc", ClockKind::Gcc, "gcc");
     visit("qcom,blair-dispcc", ClockKind::Dispcc, "dispcc");
     visit("qcom,blair-gpucc", ClockKind::Gpucc, "gpucc");
@@ -60,9 +60,9 @@ pub fn find(kind: ClockKind) -> Option<ClockController> {
         .find(|c| c.kind == kind)
 }
 
-/// Generic branch clock gate: записать CLK_ENABLE в CBCR и подождать.
-/// `reg` — смещение branch-регистра в контроллере (платформенный драйвер
-/// знает его для конкретного clock ID).
+/// Generic branch clock gate: write CLK_ENABLE to CBCR and wait.
+/// `reg` is the offset of the branch register in the controller (the platform driver
+/// knows it for a specific clock ID).
 pub fn enable_branch(kind: ClockKind, reg: usize, halt_bit: u32) -> bool {
     let Some(c) = find(kind) else {
         return false;
@@ -91,10 +91,10 @@ pub fn disable_branch(kind: ClockKind, reg: usize, halt_bit: u32) {
     }
 }
 
-/// Диагностика: включён ли branch (по CLK_ENABLE).
+/// Diagnostics: whether the branch is enabled (via CLK_ENABLE).
 pub fn branch_enabled(kind: ClockKind, reg: usize) -> bool {
     find(kind).map_or(false, |c| c.mmio.r32(reg) & 1 != 0)
 }
 
 pub const MAX_CONTROLLERS: usize = MAX_CTRL;
-pub const _: usize = config::MAX_DRIVERS; // границы драйверов используются реестром
+pub const _: usize = config::MAX_DRIVERS; // driver bounds are used by the registry

@@ -1,4 +1,4 @@
-//! Консоль: печать под локом и emergency-печать в обход лока.
+//! Console: locked printing plus emergency printing that bypasses the lock.
 use super::uart;
 use crate::sync::SpinLock;
 use core::fmt::{self, Write};
@@ -19,7 +19,7 @@ pub fn _print(args: fmt::Arguments) {
     let _ = Sink.write_fmt(args);
 }
 
-/// Вывод байтов из syscall/драйверов под локом и с замаскированными IRQ.
+/// Write bytes from syscalls/drivers under the lock with IRQs masked.
 pub fn write_bytes(bytes: &[u8]) {
     let d = crate::sync::irq::irq_save();
     {
@@ -30,15 +30,15 @@ pub fn write_bytes(bytes: &[u8]) {
     crate::sync::irq::irq_restore(d);
 }
 
-/// Без лока: для обработчиков исключений и паники.
+/// No lock: for exception handlers and panic.
 pub fn emergency_write(s: &str) {
     uart::write_str(s);
     super::fbcon::emergency_write(s);
 }
 
 pub fn _emergency_print(args: fmt::Arguments) {
-    // Не используем Sink: panic может произойти, когда console lock уже
-    // удерживается. fbcon::emergency_write работает через try_lock.
+    // Don't use Sink: a panic may happen while the console lock is already
+    // held. fbcon::emergency_write goes through try_lock.
     let mut buf = [0u8; 512];
     let mut w = EmergencySink { buf: &mut buf, n: 0 };
     let _ = w.write_fmt(args);

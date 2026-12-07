@@ -1,17 +1,17 @@
 //! Framebuffer console.
 //!
-//! На реальном устройстве UART часто недоступен. Загрузчик Android/Qualcomm
-//! оставляет включённым continuous splash и регион `splash_region` в
-//! reserved-memory: MDSS продолжает сканировать этот буфер. Мы пишем в него
-//! текст (8x16 font), поэтому лог, panic и shell-вывод видны на экране.
+//! On a real device UART is often unavailable. The Android/Qualcomm bootloader
+//! leaves continuous splash enabled and a `splash_region` reserved-memory
+//! region: MDSS keeps scanning that buffer. We write text (8x16 font) into it,
+//! so the log, panic and shell output are visible on screen.
 //!
-//! Источники буфера по приоритету:
-//! 1. `simple-framebuffer` (если DT его описывает);
-//! 2. reserved-memory узел с `splash` в имени;
+//! Buffer sources in priority order:
+//! 1. `simple-framebuffer` (if described by the DT);
+//! 2. a reserved-memory node with `splash` in its name;
 //! 3. bootarg `fbcon=WxH-BPP@HEX[,STRIDE]` (override).
 //!
-//! Запись идёт в identity-mapped RAM (splash не no-map), после каждого
-//! глифа/скролла D-кэш очищается, иначе MDSS прочитает старые пиксели.
+//! Writes go to identity-mapped RAM (splash is not no-map); after each
+//! glyph/scroll the D-cache is cleaned, otherwise MDSS would read stale pixels.
 use super::font8x16::{FONT, FONT_H, FONT_W};
 use crate::arch::aarch64::cache;
 use crate::config;
@@ -22,7 +22,7 @@ use crate::sync::SpinLock;
 #[derive(Clone, Copy)]
 struct Fb {
     enabled: bool,
-    /// Нужно ли чистить D-кэш (Normal WB mapping).
+    /// Whether the D-cache must be cleaned (Normal WB mapping).
     cached: bool,
     base: usize,
     width: u32,
@@ -55,7 +55,7 @@ fn align_up(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
-/// Разобрать `fbcon=WxH-BPP@HEX[,STRIDE]` / `fbcon=off`.
+/// Parse `fbcon=WxH-BPP@HEX[,STRIDE]` / `fbcon=off`.
 fn parse_bootarg(args: Option<&str>) -> Option<(u32, u32, u32, usize, Option<u32>, bool)> {
     let args = args?;
     let pos = args.find("fbcon=")?;
@@ -92,7 +92,7 @@ fn panel_dims(fdt: &Fdt) -> (u32, u32) {
     (w, h)
 }
 
-/// Инициализировать framebuffer console. Возвращает `true`, если экран есть.
+/// Initialize the framebuffer console. Returns `true` if a screen is available.
 pub fn init(fdt: Option<&Fdt>) -> bool {
     let Some(fdt) = fdt else {
         return false;
@@ -157,7 +157,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     }
 
     if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
-        // Bootarg override имеет приоритет над автоопределением.
+        // Bootarg override takes priority over auto-detection.
         if uaddr != 0 {
             w = uw;
             h = uh;
@@ -173,8 +173,8 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     if base == 0 {
         return false;
     }
-    // У Qualcomm splash-регион есть, а панельные props в DTB могут
-    // отсутствовать — используем размеры veux по умолчанию.
+    // On Qualcomm a splash region exists, but the panel props in the DTB may
+    // be missing — fall back to the veux default dimensions.
     if w == 0 {
         w = config::FB_DEFAULT_WIDTH;
     }
@@ -191,7 +191,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     }
     let need = stride as usize * h as usize;
     if size != usize::MAX / 2 && need > size {
-        // Возможно, загрузчик использовал выравненный stride.
+        // The bootloader may have used an aligned stride.
         let aligned = align_up(w * bpp / 8, 128);
         if aligned as usize * h as usize <= size {
             stride = aligned;
@@ -200,12 +200,12 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         }
     }
 
-    // splash живёт в RAM и уже identity-mapped (Normal WB); simplefb может
-    // быть в no-map, тогда мапим как Device.
+    // splash lives in RAM and is already identity-mapped (Normal WB); simplefb
+    // may be in no-map, in which case we map it as Device.
     let cached = match mmu::map_device(base, need.max(0x1000)) {
-        Ok(()) => false, // только что замапили как Device
-        // RAM уже отображена 2 MiB блоком: map_page вернёт Conflict, но
-        // это Normal-память, и её нужно чистить из D-кэша.
+        Ok(()) => false, // just mapped as Device
+        // RAM is already mapped by a 2 MiB block: map_page returns Conflict, but
+        // this is Normal memory and must be cleaned from the D-cache.
         Err(mmu::MapError::Exists) | Err(mmu::MapError::Conflict) => true,
         Err(_) => return false,
     };
@@ -223,7 +223,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         cx: 0,
         cy: 0,
     };
-    // Очистить экран.
+    // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;
     fb.cx = 0;
@@ -328,7 +328,7 @@ fn draw_glyph(g: &mut Fb, c: u8) {
     g.cx += 1;
 }
 
-/// Обычный вывод (под общим console lock).
+/// Regular output (under the shared console lock).
 pub fn write_bytes(bytes: &[u8]) {
     let mut g = FB.lock();
     if !g.enabled {
@@ -343,7 +343,7 @@ pub fn write_str(s: &str) {
     write_bytes(s.as_bytes());
 }
 
-/// Вывод из panic/exception: не блокируется, если fbcon уже занят.
+/// Output from panic/exception: does not block if fbcon is already busy.
 pub fn emergency_write(s: &str) {
     if let Some(mut g) = FB.try_lock() {
         if !g.enabled {
@@ -359,7 +359,7 @@ pub fn enabled() -> bool {
     FB.lock().enabled
 }
 
-/// Перерисовать экран (например, после shell).
+/// Redraw the screen (for example, after the shell).
 pub fn clear() {
     let mut g = FB.lock();
     if g.enabled {

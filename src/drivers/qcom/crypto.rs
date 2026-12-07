@@ -1,4 +1,4 @@
-//! Crypto: qcrypto/qcedev и аппаратный RNG.
+//! Crypto: qcrypto/qcedev and the hardware RNG.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -59,8 +59,8 @@ pub fn rng_present() -> bool {
     CTRL.lock().iter().flatten().any(|c| c.kind == CryptoKind::Rng)
 }
 
-/// Сырое чтение регистра RNG (конкретная последовательность инициализации
-/// LFSR зависит от версии блока).
+/// Raw RNG register read (the exact LFSR initialization sequence
+/// depends on the block version).
 pub fn rng_reg(off: usize) -> u32 {
     CTRL
         .lock()

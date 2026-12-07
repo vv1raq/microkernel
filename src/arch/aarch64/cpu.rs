@@ -1,4 +1,4 @@
-//! Мелкие обёртки над системными регистрами.
+//! Small wrappers around system registers.
 #![allow(dead_code)]
 use core::arch::asm;
 
@@ -14,7 +14,7 @@ pub fn mpidr() -> u64 {
     v
 }
 
-/// Номер ядра (Aff0).
+/// CPU number (Aff0).
 pub fn cpu_id() -> usize {
     (mpidr() & 0xff) as usize
 }

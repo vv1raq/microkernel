@@ -1,5 +1,5 @@
 // cpu_switch(prev: *mut Context, next: *const Context)
-// Context: x19..x30 (12 слов) + sp.
+// Context: x19..x30 (12 words) + sp.
 .section .text, "ax"
 .global cpu_switch
 cpu_switch:
@@ -21,7 +21,7 @@ cpu_switch:
     mov     sp, x9
     ret
 
-// Первый вход нового потока: x19 = entry, x20 = arg.
+// First entry of a new thread: x19 = entry, x20 = arg.
 .global thread_start
 thread_start:
     bl      sched_finish_switch

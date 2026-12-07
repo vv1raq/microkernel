@@ -1,4 +1,4 @@
-//! GPI DMA (Generic Packet Interface) для GENI QUP.
+//! GPI DMA (Generic Packet Interface) for GENI QUP.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;

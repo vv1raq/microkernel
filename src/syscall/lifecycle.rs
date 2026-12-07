@@ -1,13 +1,13 @@
-//! Жизненный цикл процессов и потоков.
+//! Process and thread lifecycle.
 //!
-//! * `process_create` — новый процесс с копией EL0-образа из памяти родителя;
-//! * `thread_create` — первый/очередной поток процесса (общий AddressSpace);
-//! * `wait` / `kill` — статус завершения и принудительное завершение потомка;
+//! * `process_create` — a new process with a copy of the EL0 image from the parent's memory;
+//! * `thread_create` — the first/subsequent thread of a process (shared AddressSpace);
+//! * `wait` / `kill` — exit status and forced termination of a child;
 //! * `getpid` / `gettid` / `exit_group`.
 //!
-//! Процесс, созданный пользователем, остаётся зомби после выхода последнего
-//! потока, пока родитель не заберёт статус через `wait`. Процессы, созданные
-//! ядром, освобождаются автоматически.
+//! A user-created process remains a zombie after its last thread exits until the
+//! parent collects the status via `wait`. Processes created by the kernel are
+//! freed automatically.
 use super::{abi, proc, SysResult};
 use crate::config::{self, PAGE_SIZE, USER_CODE_BASE, USER_STACK_SIZE};
 use crate::mm::aspace::{PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -20,7 +20,7 @@ pub fn process_create(image_va: usize, image_len: usize) -> SysResult<isize> {
     if image_len == 0 || image_len > config::MAX_PROCESS_IMAGE {
         return Err(abi::EINVAL);
     }
-    // Проверяем читаемость источника до создания процесса.
+    // Check that the source is readable before creating the process.
     proc::with_sys(parent, |p| p.check_readable(image_va, image_len))?;
 
     let code_len = align_up(image_len, PAGE_SIZE);
@@ -35,7 +35,7 @@ pub fn process_create(image_va: usize, image_len: usize) -> SysResult<isize> {
         while off < image_len {
             let n = (image_len - off).min(PAGE_SIZE);
             proc::with_sys(parent, |p| p.read_user_checked(image_va + off, &mut buf[..n]))?;
-            // Код отображается RX; запись идёт в обход прав страницы.
+            // Code is mapped RX; the write bypasses the page permissions.
             proc::with_sys(child, |p| p.write_user(USER_CODE_BASE + off, &buf[..n]))?;
             off += n;
         }
@@ -51,7 +51,7 @@ pub fn process_create(image_va: usize, image_len: usize) -> SysResult<isize> {
 }
 
 /// `thread_create(pid, entry, arg, stack_top) -> tid`.
-/// `entry = 0` — `USER_CODE_BASE`, `stack_top = 0` — выделить новый стек.
+/// `entry = 0` — `USER_CODE_BASE`, `stack_top = 0` — allocate a new stack.
 pub fn thread_create(pid: u64, entry: u64, arg: u64, stack_top: u64) -> SysResult<isize> {
     if pid >= config::MAX_PROCESSES as u64 {
         return Err(abi::EINVAL);
@@ -76,7 +76,7 @@ pub fn thread_create(pid: u64, entry: u64, arg: u64, stack_top: u64) -> SysResul
         p.check_exec(e)?;
         let (sp, auto) = if stack == 0 {
             let va = p.map_anon(0, USER_STACK_SIZE, PROT_READ | PROT_WRITE)?;
-            // Guard-страница под автоматически выделенным стеком.
+            // Guard page below the automatically allocated stack.
             p.create_stack_guard(va)?;
             (va + USER_STACK_SIZE - 16, Some((va, USER_STACK_SIZE)))
         } else {
@@ -114,7 +114,7 @@ pub fn thread_create(pid: u64, entry: u64, arg: u64, stack_top: u64) -> SysResul
 }
 
 /// `wait(pid, status_va, wait) -> pid | 0`.
-/// `pid == WAIT_ANY` — любой ребёнок. `wait`: 0=Poll, 1=Forever, >=2=ticks.
+/// `pid == WAIT_ANY` — any child. `wait`: 0=Poll, 1=Forever, >=2=ticks.
 pub fn wait(pid: u64, status_va: usize, wait: u64) -> SysResult<isize> {
     let me = proc::current().ok_or(abi::ESRCH)?;
     let target = if pid == abi::WAIT_ANY {
@@ -152,7 +152,7 @@ pub fn wait(pid: u64, status_va: usize, wait: u64) -> SysResult<isize> {
     }
 }
 
-/// `kill(pid, status) -> 0` (для собственного pid не возвращается).
+/// `kill(pid, status) -> 0` (does not return for the caller's own pid).
 pub fn kill(pid: u64, status: u64) -> SysResult<isize> {
     if pid >= config::MAX_PROCESSES as u64 {
         return Err(abi::EINVAL);
@@ -168,13 +168,13 @@ pub fn kill(pid: u64, status: u64) -> SysResult<isize> {
 
     proc::set_exit_status(target, status as i64)?;
     proc::signal_threads(target, status as i64, None);
-    // Если потоков ещё не было (process_create + kill без thread_create),
-    // процесс сразу становится зомби и доступен для wait.
+    // If there were no threads yet (process_create + kill without thread_create),
+    // the process immediately becomes a zombie and is available for wait.
     proc::zombify_if_idle(target)?;
     Ok(0)
 }
 
-/// `exit_group(status) -> !` — завершить все потоки текущего процесса.
+/// `exit_group(status) -> !` — terminate all threads of the current process.
 pub fn exit_group(status: i64) -> ! {
     if let Some(pid) = proc::current() {
         let _ = proc::set_exit_status(pid, status);

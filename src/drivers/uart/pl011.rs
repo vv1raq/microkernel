@@ -1,4 +1,4 @@
-//! Драйвер ARM PL011 UART (polled).
+//! ARM PL011 UART driver (polled).
 use core::ptr::{read_volatile, write_volatile};
 
 const DR: usize = 0x00;
@@ -39,7 +39,7 @@ impl Pl011 {
         unsafe { write_volatile((self.base + off) as *mut u32, v) }
     }
 
-    /// `clock_hz == 0` или `baud == 0` — скорость не трогаем (QEMU / прошивка).
+    /// `clock_hz == 0` or `baud == 0` — leave the baud rate untouched (QEMU / firmware).
     pub fn init(&self, clock_hz: u32, baud: u32) {
         self.write(CR, 0);
         self.write(ICR, 0x7ff);
@@ -68,9 +68,9 @@ impl Pl011 {
         }
     }
 
-    /// Разрешить прерывание по приёму (RX + receive timeout).
+    /// Enable the receive interrupt (RX + receive timeout).
     pub fn enable_rx_irq(&self) {
-        // Сбросить старые события и включить только RX/RT.
+        // Clear old events and enable only RX/RT.
         self.write(ICR, 0x7ff);
         self.write(IMSC, INT_RX | INT_RT);
     }
@@ -80,11 +80,11 @@ impl Pl011 {
         self.write(ICR, 0x7ff);
     }
 
-    /// Обработчик IRQ: вычитать FIFO и очистить все причины.
-    /// Возвращает число принятых байт.
+    /// IRQ handler: read out the FIFO and clear all causes.
+    /// Returns the number of bytes received.
     pub fn handle_irq(&self) -> usize {
         let mut n = 0;
-        // PL011 FIFO может содержать до 16/32 байт; читаем до опустошения.
+        // The PL011 FIFO can hold up to 16/32 bytes; read until it is empty.
         for _ in 0..64 {
             match self.try_getc() {
                 Some(b) => {
@@ -94,7 +94,7 @@ impl Pl011 {
                 None => break,
             }
         }
-        // RX, RT, framing/parity/overrun errors — снять все.
+        // RX, RT, framing/parity/overrun errors — clear them all.
         self.write(ICR, 0x7ff);
         n
     }

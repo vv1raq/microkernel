@@ -40,7 +40,7 @@ pub fn count() -> usize {
     NVMEM.lock().iter().filter(|n| n.is_some()).count()
 }
 
-/// Прочитать fuse-байты (для калибровки TSENS/GPU/CPR).
+/// Read fuse bytes (for TSENS/GPU/CPR calibration).
 pub fn read(off: usize, out: &mut [u8]) -> bool {
     let Some(nv) = NVMEM.lock().iter().flatten().copied().next() else {
         return false;

@@ -1,8 +1,8 @@
-//! Операции над объектами ядра через capability.
+//! Operations on kernel objects through capabilities.
 //!
-//! Каждая операция: (1) проверяет handle, тип и права через `CSpace::lookup`,
-//! (2) повторно проверяет объект под локом таблицы (между шагами он мог быть
-//! уничтожен), (3) выполняет действие, (4) будит потоки уже после отпускания лока.
+//! Every operation: (1) checks the handle, type and rights via `CSpace::lookup`,
+//! (2) rechecks the object under the table lock (it could have been destroyed
+//! between the steps), (3) performs the action, (4) wakes threads only after the lock is released.
 use super::cspace::{CSpace, Handle};
 use super::object::{self, Message, ObjRef, ObjType};
 use super::{CapError, Rights};
@@ -11,10 +11,10 @@ use crate::mm::aspace::{AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::mm::pmm;
 use crate::sched;
 
-/// Максимальный размер shm-региона (в страницах).
+/// Maximum size of an shm region (in pages).
 pub const SHM_MAX_PAGES: usize = 1024;
 
-// ---------- создание объектов ----------
+// ---------- object creation ----------
 
 pub fn create_endpoint(cs: &mut CSpace, rights: Rights) -> Result<Handle, CapError> {
     let o = object::create(ObjType::Endpoint, 0, 0)?;
@@ -26,14 +26,14 @@ pub fn create_port(cs: &mut CSpace, rights: Rights) -> Result<Handle, CapError> 
     cs.insert_new(o, rights, 0)
 }
 
-/// Shared memory: `pages` непрерывных обнулённых страниц.
+/// Shared memory: `pages` contiguous zeroed pages.
 pub fn create_shm(cs: &mut CSpace, pages: usize, rights: Rights) -> Result<Handle, CapError> {
     if pages == 0 || pages > SHM_MAX_PAGES {
         return Err(CapError::BadArgs);
     }
     let base = pmm::alloc_contiguous(pages, 1).ok_or(CapError::NoMemory)?;
     match object::create(ObjType::Shm, base, pages) {
-        Ok(o) => cs.insert_new(o, rights, 0), // при ошибке discard вернёт страницы в PMM
+        Ok(o) => cs.insert_new(o, rights, 0), // on error discard returns the pages to the PMM
         Err(e) => {
             pmm::free_contiguous(base, pages);
             Err(e)
@@ -41,19 +41,19 @@ pub fn create_shm(cs: &mut CSpace, pages: usize, rights: Rights) -> Result<Handl
     }
 }
 
-/// Объект-дескриптор процесса (жизненным циклом процесса управляет этап 4/proc).
+/// Process descriptor object (the process lifecycle is managed by stage 4/proc).
 pub fn create_process(cs: &mut CSpace, pid: usize, rights: Rights) -> Result<Handle, CapError> {
     let o = object::create(ObjType::Process, pid, 0)?;
     cs.insert_new(o, rights, 0)
 }
 
-/// Объект-дескриптор потока.
+/// Thread descriptor object.
 pub fn create_thread(cs: &mut CSpace, tid: usize, rights: Rights) -> Result<Handle, CapError> {
     let o = object::create(ObjType::Thread, tid, 0)?;
     cs.insert_new(o, rights, 0)
 }
 
-/// Идентификатор, записанный в Process/Thread-объекте.
+/// Identifier stored in a Process/Thread object.
 pub fn object_id(cs: &CSpace, h: Handle, ty: ObjType) -> Result<usize, CapError> {
     if ty != ObjType::Process && ty != ObjType::Thread {
         return Err(CapError::BadArgs);
@@ -64,24 +64,24 @@ pub fn object_id(cs: &CSpace, h: Handle, ty: ObjType) -> Result<usize, CapError>
 
 // ---------- Port ----------
 
-/// Режим ожидания приёма.
+/// Wait mode for receiving.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wait {
-    /// Не ждать: пустая очередь -> `QueueEmpty`.
+    /// Do not wait: empty queue -> `QueueEmpty`.
     Poll,
-    /// Ждать сколько потребуется.
+    /// Wait as long as needed.
     Forever,
-    /// Ждать не дольше n тиков -> `Timeout`.
+    /// Wait no longer than n ticks -> `Timeout`.
     Ticks(u64),
 }
 
-/// Отправить сообщение без ожидания (`QueueFull`, если очередь полна).
+/// Send a message without waiting (`QueueFull` if the queue is full).
 pub fn port_send(cs: &CSpace, h: Handle, words: &[u64]) -> Result<(), CapError> {
     port_send_wait(cs, h, words, Wait::Poll)
 }
 
-/// Отправить сообщение; при полной очереди ждать места согласно `wait`.
-/// Badge берётся из capability отправителя.
+/// Send a message; if the queue is full, wait for space according to `wait`.
+/// The badge is taken from the sender's capability.
 pub fn port_send_wait(cs: &CSpace, h: Handle, words: &[u64], wait: Wait) -> Result<(), CapError> {
     if words.len() > IPC_MSG_WORDS {
         return Err(CapError::BadArgs);
@@ -148,7 +148,7 @@ pub fn port_send_wait(cs: &CSpace, h: Handle, words: &[u64], wait: Wait) -> Resu
     res
 }
 
-/// Принять сообщение.
+/// Accept a message.
 pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError> {
     let me = sched::current();
     let register = wait != Wait::Poll;
@@ -158,8 +158,8 @@ pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError
     };
     let mut last_obj: Option<ObjRef> = None;
     let res = loop {
-        // capability перепроверяется на каждой итерации: порт могли уничтожить
-        // или capability отозвать, пока мы спали
+        // the capability is rechecked on every iteration: the port could have been destroyed
+        // or the capability revoked while we were sleeping
         let cap = match cs.lookup(h, ObjType::Port, Rights::RECV) {
             Ok(c) => c,
             Err(e) => break Err(e),
@@ -168,7 +168,7 @@ pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError
         let got = object::with(|t| -> Result<(Option<Message>, Option<usize>), CapError> {
             let p = t.port_mut(cap.obj)?;
             if let Some(m) = p.pop() {
-                // место освободилось — разбудить одного ждущего отправителя
+                // space has been freed — wake one waiting sender
                 return Ok((Some(m), p.send_waiter.pop()));
             }
             if !register {
@@ -195,7 +195,7 @@ pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError
                 if sched::ticks() >= deadline {
                     break Err(CapError::Timeout);
                 }
-                // просыпаемся по тику либо раньше — по wake от отправителя
+                // wake on a tick or earlier — on a wake from the sender
                 sched::sleep_ticks(1);
             }
             Wait::Poll => {}
@@ -203,7 +203,7 @@ pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError
     };
     if register {
         if let Some(o) = last_obj {
-            // убрать себя из очереди ожидания (если порт ещё жив)
+            // remove ourselves from the wait queue (if the port is still alive)
             let _ = object::with(|t| -> Result<(), CapError> {
                 t.port_mut(o)?.waiter.remove(me);
                 Ok(())
@@ -213,20 +213,20 @@ pub fn port_recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError
     res
 }
 
-/// Сколько сообщений лежит в очереди порта.
+/// How many messages are in the port queue.
 pub fn port_pending(cs: &CSpace, h: Handle) -> Result<usize, CapError> {
     let cap = cs.lookup(h, ObjType::Port, Rights::NONE)?;
     object::with(|t| t.port_mut(cap.obj).map(|p| p.len()))
 }
 
-// ---------- Notification (уведомления/события) ----------
+// ---------- Notification (notifications/events) ----------
 
 pub fn create_notification(cs: &mut CSpace, rights: Rights) -> Result<Handle, CapError> {
     let o = object::create(ObjType::Notification, 0, 0)?;
     cs.insert_new(o, rights, 0)
 }
 
-/// Установить биты уведомления (логическое ИЛИ) и разбудить ждущих.
+/// Set the notification bits (logical OR) and wake the waiters.
 pub fn notify_signal(cs: &CSpace, h: Handle, bits: u64) -> Result<(), CapError> {
     let cap = cs.lookup(h, ObjType::Notification, Rights::SEND)?;
     let mut wake = [0u16; config::WAIT_QUEUE_LEN];
@@ -251,8 +251,8 @@ pub fn notify_signal(cs: &CSpace, h: Handle, bits: u64) -> Result<(), CapError> 
     Ok(())
 }
 
-/// Дождаться любого из битов `mask` (mask == 0 — любой), вернуть и сбросить
-/// сработавшие биты.
+/// Wait for any of the `mask` bits (mask == 0 — any), return and clear
+/// the bits that fired.
 pub fn notify_wait(cs: &CSpace, h: Handle, mask: u64, wait: Wait) -> Result<u64, CapError> {
     let me = sched::current();
     let register = wait != Wait::Poll;
@@ -310,7 +310,7 @@ pub fn notify_wait(cs: &CSpace, h: Handle, mask: u64, wait: Wait) -> Result<u64,
     res
 }
 
-// ---------- Device (MMIO + IRQ для EL0-драйверов) ----------
+// ---------- Device (MMIO + IRQ for EL0 drivers) ----------
 
 pub fn create_device(cs: &mut CSpace, base: usize, size: usize, irq: u32, rights: Rights) -> Result<Handle, CapError> {
     if size == 0 || base & (PAGE_SIZE - 1) != 0 || size & (PAGE_SIZE - 1) != 0 {
@@ -325,7 +325,7 @@ pub fn create_device(cs: &mut CSpace, base: usize, size: usize, irq: u32, rights
     Ok(h)
 }
 
-/// (физический базовый адрес, размер, INTID) устройства.
+/// (physical base address, size, INTID) of the device.
 pub fn device_info(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize, u32), CapError> {
     let cap = cs.lookup(h, ObjType::Device, need)?;
     object::with(|t| {
@@ -334,7 +334,7 @@ pub fn device_info(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize
     })
 }
 
-/// Отобразить MMIO-регион устройства в адресное пространство (device-память).
+/// Map the device's MMIO region into an address space (device memory).
 pub fn device_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: u32) -> Result<ShmMapping, CapError> {
     let mut need = Rights::MAP;
     if prot & PROT_READ != 0 {
@@ -358,7 +358,7 @@ pub fn device_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, pro
     }
 }
 
-// ---------- Endpoint (очереди ожидания для синхронного IPC) ----------
+// ---------- Endpoint (wait queues for synchronous IPC) ----------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dir {
@@ -373,7 +373,7 @@ fn dir_right(d: Dir) -> Rights {
     }
 }
 
-/// Поставить поток в очередь ожидания endpoint (отправителей или получателей).
+/// Put the thread into the endpoint wait queue (senders or receivers).
 pub fn endpoint_enqueue(cs: &CSpace, h: Handle, d: Dir, tid: usize) -> Result<(), CapError> {
     let cap = cs.lookup(h, ObjType::Endpoint, dir_right(d))?;
     object::with(|t| {
@@ -387,7 +387,7 @@ pub fn endpoint_enqueue(cs: &CSpace, h: Handle, d: Dir, tid: usize) -> Result<()
     })
 }
 
-/// Взять первый ожидающий поток (FIFO).
+/// Take the first waiting thread (FIFO).
 pub fn endpoint_dequeue(cs: &CSpace, h: Handle, d: Dir) -> Result<Option<usize>, CapError> {
     let cap = cs.lookup(h, ObjType::Endpoint, dir_right(d))?;
     object::with(|t| {
@@ -399,9 +399,9 @@ pub fn endpoint_dequeue(cs: &CSpace, h: Handle, d: Dir) -> Result<Option<usize>,
 
 // ---------- Shared memory ----------
 
-/// Токен отображения. Хранится у процесса; нужен для `shm_unmap`.
-/// Пока токен жив, регион закреплён (pin): destroy вернёт `Busy`, а при
-/// закрытии всех capability страницы не освободятся.
+/// Mapping token. Stored by the process; needed for `shm_unmap`.
+/// While the token is alive the region is pinned: destroy returns `Busy`, and when
+/// all capabilities are closed the pages are not freed.
 #[derive(Clone, Copy, Debug)]
 pub struct ShmMapping {
     pub obj: ObjRef,
@@ -409,8 +409,8 @@ pub struct ShmMapping {
     pub len: usize,
 }
 
-/// Отобразить shm в адресное пространство. Права prot должны быть покрыты
-/// правами capability: READ/WRITE/EXEC соответственно, плюс MAP.
+/// Map shm into an address space. The prot rights must be covered by the
+/// capability's rights: READ/WRITE/EXEC respectively, plus MAP.
 pub fn shm_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: u32) -> Result<ShmMapping, CapError> {
     let mut need = Rights::MAP;
     if prot & PROT_READ != 0 {
@@ -423,7 +423,7 @@ pub fn shm_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: 
         need = need | Rights::EXEC;
     }
     let cap = cs.lookup(h, ObjType::Shm, need)?;
-    // закрепить регион: +1 pin и +1 ссылка (объект переживёт закрытие capability)
+    // pin the region: +1 pin and +1 reference (the object outlives the capability being closed)
     let (base, pages) = object::with(|t| -> Result<(usize, usize), CapError> {
         t.retain(cap.obj, Some(cap.epoch))?;
         let s = t.shm_mut(cap.obj)?;
@@ -452,28 +452,28 @@ fn unpin(o: ObjRef) {
     }
 }
 
-/// Снять отображение и открепить регион.
+/// Unmap and unpin the region.
 pub fn shm_unmap(asp: &mut AddressSpace, m: ShmMapping) -> Result<(), CapError> {
     asp.unmap(m.va, m.len)?;
     unpin(m.obj);
     Ok(())
 }
 
-/// Физический адрес и размер региона (для ядра/драйверов; память identity-mapped).
+/// Physical address and size of the region (for the kernel/drivers; memory is identity-mapped).
 pub fn shm_phys(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize), CapError> {
     let cap = cs.lookup(h, ObjType::Shm, need)?;
     object::with(|t| t.shm_mut(cap.obj).map(|s| (s.base, s.pages * PAGE_SIZE)))
 }
 
-// ---------- диагностика ----------
+// ---------- diagnostics ----------
 
-/// Убрать завершившийся поток из очередей портов (endpoint-очереди чистит
-/// `ipc::thread_exit`, futex — свой модуль).
+/// Remove an exited thread from the port queues (endpoint queues are cleaned by
+/// `ipc::thread_exit`, futex — by its own module).
 pub fn thread_exit(tid: usize) {
     if tid >= config::MAX_THREADS {
         return;
     }
-    // Очереди неиспользуемых портов пусты, поэтому проверять `used` не нужно.
+    // The queues of unused ports are empty, so there is no need to check `used`.
     object::with(|t| {
         for p in t.ports.iter_mut() {
             p.waiter.remove(tid);
@@ -485,7 +485,7 @@ pub fn thread_exit(tid: usize) {
     });
 }
 
-/// Сводка по таблице объектов: (живых объектов, максимум).
+/// Summary of the object table: (live objects, maximum).
 pub fn object_stats() -> (usize, usize) {
     (object::live_count(), config::MAX_KERNEL_OBJECTS)
 }

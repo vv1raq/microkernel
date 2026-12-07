@@ -1,27 +1,28 @@
-//! GICv3: распределитель (GICD), редистрибьюторы (GICR) и CPU-интерфейс
+//! GICv3: distributor (GICD), redistributors (GICR) and CPU interface
 //! (`ICC_*`).
 //!
 //! Copyright 2023 The arm-gic Authors (original design and register code).
 //!
-//! Драйвер написан по мотивам `google/arm-gic` (файлы `src/gicv3.rs` и
-//! `src/gicv3/registers.rs`, лицензия MIT OR Apache-2.0), но полностью
-//! самодостаточен: внешних крейтов нет, регистры описаны смещениями и
-//! читаются/пишутся через `read_volatile`/`write_volatile`, системные
-//! регистры — через `msr`/`mrs`.
+//! This driver is based on `google/arm-gic` (files `src/gicv3.rs` and
+//! `src/gicv3/registers.rs`, licensed MIT OR Apache-2.0), but is fully
+//! self-contained: there are no external crates, registers are described by
+//! offsets and accessed through `read_volatile`/`write_volatile`, and system
+//! registers through `msr`/`mrs`.
 //!
-//! Что взято из `arm-gic`:
-//! * последовательность `setup`: `init_cpu` → `GICD_CTLR = ARE_S |
-//!   EnableGrp1NS` → все SGI/PPI и SPI в группу 1 → `ICC_IGRPEN1_EL1 = 1`;
-//! * `init_cpu`: `ICC_SRE_EL1 = 1`, пробуждение редистрибьютора через
+//! What was taken from `arm-gic`:
+//! * the `setup` sequence: `init_cpu` → `GICD_CTLR = ARE_S |
+//!   EnableGrp1NS` → all SGI/PPI and SPI into group 1 → `ICC_IGRPEN1_EL1 = 1`;
+//! * `init_cpu`: `ICC_SRE_EL1 = 1`, wake the redistributor via
 //!   `GICR_WAKER`, `ICC_CTLR_EL1 = 0`;
-//! * линейная адресация редистрибьюторов (`cpu * stride`), шаг 0x20000,
-//!   при поддержке VLPIS — 0x40000;
-//! * типы `IntId`, `Trigger`, `SgiTarget`, `SgiTargetGroup`,
-//!   `InterruptGroup` и работа с `GICD_IROUTER`/`GICR_ISENABLER0`.
+//! * linear redistributor addressing (`cpu * stride`), stride 0x20000,
+//!   and 0x40000 when VLPIS is supported;
+//! * the types `IntId`, `Trigger`, `SgiTarget`, `SgiTargetGroup`,
+//!   `InterruptGroup` and handling of `GICD_IROUTER`/`GICR_ISENABLER0`.
 //!
-//! Отличия от `arm-gic`: нет `safe-mmio`/`zerocopy`/`bitflags`; глобальный
-//! экземпляр лежит под `SpinLock`, а горячий путь (`ack`/`eoi`) использует
-//! функции без `self`, чтобы не брать лок в обработчике прерывания.
+//! Differences from `arm-gic`: no `safe-mmio`/`zerocopy`/`bitflags`; the
+//! global instance lives behind a `SpinLock`, and the hot path (`ack`/`eoi`)
+//! uses functions without `self` so the lock is not taken in the interrupt
+//! handler.
 #![allow(dead_code)]
 
 use crate::sync::irq::{irq_restore, irq_save};
@@ -31,20 +32,20 @@ use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// ======================= IntId и вспомогательные типы =======================
+// ======================= IntId and helper types =======================
 
-/// Номер прерывания (SGI 0..15, PPI 16..31, SPI 32..1019).
+/// Interrupt number (SGI 0..15, PPI 16..31, SPI 32..1019).
 #[derive(Copy, Clone, Eq, Ord, PartialOrd, PartialEq, Debug)]
 pub struct IntId(u32);
 
 impl IntId {
-    /// «Нет прерывания» (ICC_IAR1_EL1).
+    /// "No interrupt" (ICC_IAR1_EL1).
     pub const SPECIAL_NONE: Self = Self(1023);
-    /// Количество SGI.
+    /// Number of SGIs.
     pub const SGI_COUNT: u32 = 16;
-    /// Количество обычных PPI.
+    /// Number of ordinary PPIs.
     pub const PPI_COUNT: u32 = 16;
-    /// Максимум SPI (ID 32..1019).
+    /// Maximum SPI count (ID 32..1019).
     pub const MAX_SPI_COUNT: u32 = 988;
 
     pub const fn sgi(n: u32) -> Self {
@@ -65,7 +66,7 @@ impl IntId {
     pub const fn is_ppi(self) -> bool {
         16 <= self.0 && self.0 < 32
     }
-    /// SGI или PPI: прерывание приватно для ядра (GICR).
+    /// SGI or PPI: the interrupt is private to a core (GICR).
     pub const fn is_private(self) -> bool {
         self.0 < 32
     }
@@ -80,26 +81,26 @@ impl From<IntId> for u32 {
     }
 }
 
-/// Тип срабатывания прерывания.
+/// Interrupt trigger type.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Trigger {
     Edge,
     Level,
 }
 
-/// Группа прерывания для ack/eoi.
+/// Interrupt group for ack/eoi.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum InterruptGroup {
     Group0,
     Group1,
 }
 
-/// Куда послать SGI.
+/// Where to send an SGI.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SgiTarget {
-    /// Все ядра, кроме текущего (IRM = 1).
+    /// All cores except the current one (IRM = 1).
     All,
-    /// Ядра, совпадающие по Aff3..Aff1 и битовой маске Aff0.
+    /// Cores matching Aff3..Aff1 and the Aff0 bit mask.
     List {
         affinity3: u8,
         affinity2: u8,
@@ -111,16 +112,16 @@ pub enum SgiTarget {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SgiTargetGroup {
     Group0,
-    /// Group 1 текущего состояния безопасности.
+    /// Group 1 of the current security state.
     CurrentGroup1,
-    /// Group 1 другого состояния безопасности.
+    /// Group 1 of the other security state.
     OtherGroup1,
 }
 
-/// Маска номеров аффинности в MPIDR (Aff0..Aff3, без бита MT).
+/// Mask of affinity numbers in MPIDR (Aff0..Aff3, without the MT bit).
 pub const AFF_MASK: u64 = 0xff_00ff_ffff;
 
-// ============================ Смещения регистров ============================
+// ============================ Register offsets ============================
 
 mod gicd {
     pub const CTLR: usize = 0x0000;
@@ -131,14 +132,14 @@ mod gicd {
     pub const IPRIORITYR: usize = 0x0400;
     pub const ICFGR: usize = 0x0C00;
     pub const IGRPMODR: usize = 0x0D00;
-    /// 64-битные GICD_IROUTER для SPI; индекс — `intid - 32`.
+    /// 64-bit GICD_IROUTER for SPIs; the index is `intid - 32`.
     pub const IROUTER: usize = 0x6000;
 }
 
 mod gicr {
     pub const TYPER: usize = 0x0008;
     pub const WAKER: usize = 0x0014;
-    /// Смещение блока SGI/PPI внутри кадра редистрибьютора.
+    /// Offset of the SGI/PPI block within a redistributor frame.
     pub const SGI_OFFSET: usize = 0x10000;
 }
 
@@ -160,7 +161,7 @@ const GICD_CTLR_ENABLE_GRP1NS: u32 = 1 << 1;
 const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
 
-// ============================ Доступ к регистрам ============================
+// ============================ Register access ============================
 
 #[inline]
 fn r32(base: usize, off: usize) -> u32 {
@@ -183,7 +184,7 @@ fn w64(base: usize, off: usize, v: u64) {
     unsafe { write_volatile((base + off) as *mut u64, v) }
 }
 
-/// Изменить один бит в массиве set/clear-enable регистров.
+/// Modify a single bit in the set/clear-enable register array.
 fn modify_bit(base: usize, off: usize, nth: usize, set: bool) {
     let addr = base + off + 4 * (nth / 32);
     let mask = 1u32 << (nth % 32);
@@ -192,7 +193,7 @@ fn modify_bit(base: usize, off: usize, nth: usize, set: bool) {
     unsafe { write_volatile(addr as *mut u32, new) };
 }
 
-/// Размер окна редистрибьютора: 0x20000, а при VLPIS — 0x40000.
+/// Redistributor window size: 0x20000, or 0x40000 with VLPIS.
 fn redistributor_window_size(gicr_base: usize, gic_v4: bool) -> usize {
     if !gic_v4 {
         return 0x20000;
@@ -205,7 +206,7 @@ fn redistributor_window_size(gicr_base: usize, gic_v4: bool) -> usize {
     }
 }
 
-// ============================ Системные регистры ============================
+// ============================ System registers ============================
 
 #[inline]
 fn icc_sre_enable() {
@@ -244,7 +245,7 @@ fn icc_igrpen1_write(enable: bool) {
     }
 }
 
-/// ICC_IAR1_EL1: подтвердить Group 1.
+/// ICC_IAR1_EL1: acknowledge Group 1.
 #[inline]
 fn icc_iar1_read() -> u32 {
     let v: u64;
@@ -252,7 +253,7 @@ fn icc_iar1_read() -> u32 {
     v as u32
 }
 
-/// ICC_EOIR1_EL1: завершить Group 1.
+/// ICC_EOIR1_EL1: end Group 1.
 #[inline]
 fn icc_eoir1_write(intid: u32) {
     unsafe {
@@ -265,7 +266,7 @@ fn icc_eoir1_write(intid: u32) {
     }
 }
 
-/// ICC_SGI1R_EL1: послать SGI в Group 1 текущего состояния.
+/// ICC_SGI1R_EL1: send an SGI to Group 1 of the current state.
 #[inline]
 fn icc_sgi1r_write(v: u64) {
     unsafe {
@@ -279,10 +280,10 @@ fn icc_sgi1r_write(v: u64) {
     }
 }
 
-// =============================== Драйвер ====================================
+// =============================== Driver ====================================
 
-/// GICv3. `cpu` во всех методах — линейный индекс редистрибьютора
-/// (`0..cpu_count`), как в `arm-gic`.
+/// GICv3. `cpu` in all methods is the linear redistributor index
+/// (`0..cpu_count`), as in `arm-gic`.
 pub struct GicV3 {
     gicd: usize,
     gicr_base: usize,
@@ -292,8 +293,8 @@ pub struct GicV3 {
 
 impl GicV3 {
     /// # Safety
-    /// `gicd` и `gicr_base` должны быть отображены как Device-память и
-    /// больше нигде не использоваться напрямую.
+    /// `gicd` and `gicr_base` must be mapped as Device memory and must not
+    /// be used directly anywhere else.
     pub unsafe fn new(
         gicd: usize,
         gicr_base: usize,
@@ -324,28 +325,28 @@ impl GicV3 {
         (32 * it_lines).min(IntId::MAX_SPI_COUNT)
     }
 
-    /// Дождаться окончания записи в GICD_CTLR (RWP).
+    /// Wait for a write to GICD_CTLR to complete (RWP).
     pub fn gicd_barrier(&self) {
         while r32(self.gicd, gicd::CTLR) & GICD_CTLR_RWP != 0 {
             spin_loop();
         }
     }
 
-    /// Полная инициализация: дистрибьютор, все редистрибьюторы и текущий CPU.
+    /// Full initialization: distributor, all redistributors and the current CPU.
     pub fn setup(&mut self, cpu: usize) {
         self.init_cpu(cpu);
 
-        // ARE_S | EnableGrp1NS (как arm-gic; бит ARE_S используется и на
-        // non-secure EL1 в QEMU, где security extensions выключены).
+        // ARE_S | EnableGrp1NS (as in arm-gic; the ARE_S bit is also used at
+        // non-secure EL1 in QEMU, where security extensions are disabled).
         w32(self.gicd, gicd::CTLR, GICD_CTLR_ARE_S | GICD_CTLR_ENABLE_GRP1NS);
         self.gicd_barrier();
 
-        // Все SGI/PPI каждого редистрибьютора — в Group 1.
+        // All SGI/PPI of each redistributor go into Group 1.
         for c in 0..self.cpu_count {
             w32(self.sgi(c), sgi::IGROUPR0, 0xffff_ffff);
         }
 
-        // Все SPI — в Group 1.
+        // All SPIs go into Group 1.
         let max_reg = self.num_spis() as usize + 32;
         let mut i = 32;
         while i < max_reg {
@@ -362,23 +363,23 @@ impl GicV3 {
         icc_igrpen1_write(true);
     }
 
-    /// Инициализация редистрибьютора и CPU-интерфейса текущего ядра.
+    /// Initialize the redistributor and CPU interface of the current core.
     pub fn init_cpu(&mut self, cpu: usize) {
         icc_sre_enable();
 
-        // Если ядро уже разбужено, ошибка не важна.
+        // If the core is already awake, the error does not matter.
         let _ = self.redistributor_mark_core_awake(cpu);
 
-        // EOImode=0, раздельные группы прерываний (значение сброса).
+        // EOImode=0, separate interrupt groups (reset value).
         icc_ctlr_write(0);
     }
 
-    /// GICR_WAKER: сообщить, что ядро проснулось, и дождаться ChildrenAsleep=0.
+    /// GICR_WAKER: report that the core is awake and wait for ChildrenAsleep=0.
     fn redistributor_mark_core_awake(&mut self, cpu: usize) -> bool {
         let r = self.gicr(cpu);
         let mut waker = r32(r, gicr::WAKER);
         if waker & GICR_WAKER_CHILDREN_ASLEEP == 0 {
-            return false; // уже проснулся
+            return false; // already awake
         }
         waker &= !GICR_WAKER_PROCESSOR_SLEEP;
         w32(r, gicr::WAKER, waker);
@@ -388,17 +389,17 @@ impl GicV3 {
         true
     }
 
-    /// Включить/выключить Group 1 для текущего состояния безопасности.
+    /// Enable/disable Group 1 for the current security state.
     pub fn enable_group1(enable: bool) {
         icc_igrpen1_write(enable);
     }
 
-    /// Включить/выключить прерывание. Для SGI/PPI нужен номер CPU.
+    /// Enable/disable an interrupt. SGI/PPI require a CPU number.
     pub fn enable_interrupt(&mut self, intid: IntId, cpu: Option<usize>, enable: bool) {
         if intid.is_private() {
             let base = self.sgi(cpu.expect("SGI/PPI needs a CPU"));
             let off = if enable { sgi::ISENABLER0 } else { sgi::ICENABLER0 };
-            // ISENABLER0/ICENABLER0 — одиночные 32-битные регистры для ID 0..31.
+            // ISENABLER0/ICENABLER0 are single 32-bit registers for ID 0..31.
             modify_bit(base, off, intid.0 as usize, true);
         } else {
             let off = if enable {
@@ -410,7 +411,7 @@ impl GicV3 {
         }
     }
 
-    /// Приоритет прерывания (меньше — важнее).
+    /// Interrupt priority (lower is more important).
     pub fn set_interrupt_priority(
         &mut self,
         intid: IntId,
@@ -425,7 +426,7 @@ impl GicV3 {
         }
     }
 
-    /// Тип срабатывания (level/edge).
+    /// Trigger type (level/edge).
     pub fn set_trigger(&mut self, intid: IntId, cpu: Option<usize>, trigger: Trigger) {
         let index = (intid.0 / 16) as usize;
         let bit = 1u32 << (((intid.0 % 16) * 2) + 1);
@@ -442,22 +443,22 @@ impl GicV3 {
         w32(base, off + 4 * index, new);
     }
 
-    /// Включить SPI и направить его на ядро с указанным MPIDR.
+    /// Enable an SPI and route it to the core with the given MPIDR.
     pub fn route_spi(&mut self, intid: IntId, target_mpidr: u64) {
         let idx = (intid.0 - 32) as usize;
         w64(self.gicd, gicd::IROUTER + 8 * idx, target_mpidr & AFF_MASK);
     }
 
-    /// ICC_PMR_EL1: маска приоритета. 0xff пропускает все приоритеты.
+    /// ICC_PMR_EL1: priority mask. 0xff lets all priorities through.
     pub fn set_priority_mask(min_priority: u8) {
         icc_pmr_write(min_priority as u64);
     }
 
-    /// Подтвердить прерывание группы `group`.
+    /// Acknowledge an interrupt of group `group`.
     pub fn get_and_acknowledge_interrupt(group: InterruptGroup) -> Option<IntId> {
         let id = match group {
             InterruptGroup::Group1 => icc_iar1_read(),
-            // Group 0 в этом ядре не используется; на всякий случай читаем IAR0.
+            // Group 0 is not used on this core; read IAR0 just in case.
             InterruptGroup::Group0 => {
                 let v: u64;
                 unsafe {
@@ -473,7 +474,7 @@ impl GicV3 {
         }
     }
 
-    /// Завершить обработку прерывания группы `group`.
+    /// Finish handling an interrupt of group `group`.
     pub fn end_interrupt(intid: IntId, group: InterruptGroup) {
         match group {
             InterruptGroup::Group1 => icc_eoir1_write(intid.0),
@@ -488,7 +489,7 @@ impl GicV3 {
         }
     }
 
-    /// Послать SGI ядрам, выбранным `target`.
+    /// Send an SGI to the cores selected by `target`.
     pub fn send_sgi(intid: IntId, target: SgiTarget, group: SgiTargetGroup) {
         assert!(intid.is_sgi());
 
@@ -532,25 +533,25 @@ impl GicV3 {
     }
 }
 
-// ======================= Глобальный экземпляр и API ядра ====================
+// ======================= Global instance and kernel API ====================
 
 static GIC: SpinLock<Option<GicV3>> = SpinLock::new(None);
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// `GicV3::setup` уже выполнен (дистрибьютор сконфигурирован).
+/// `GicV3::setup` has already run (the distributor is configured).
 static DIST_READY: AtomicBool = AtomicBool::new(false);
 
 const NO_FRAME: usize = usize::MAX;
-/// Логический CPU (индекс в DTB) → кадр GICR. На некоторых SoC порядок
-/// редистрибьюторов не совпадает с порядком `cpu@N`, поэтому кадр ищется по
-/// `GICR_TYPER.Affinity_Value`, а не по номеру.
+/// Logical CPU (DTB index) → GICR frame. On some SoCs the order of the
+/// redistributors does not match the order of `cpu@N`, so the frame is looked
+/// up by `GICR_TYPER.Affinity_Value` rather than by number.
 static GICR_MAP: [AtomicUsize; crate::config::MAX_CPUS] =
     [const { AtomicUsize::new(NO_FRAME) }; crate::config::MAX_CPUS];
 static GICR_BASE: AtomicUsize = AtomicUsize::new(0);
 static GICR_STRIDE: AtomicUsize = AtomicUsize::new(0);
 
 fn with<R>(f: impl FnOnce(&mut GicV3) -> R) -> Option<R> {
-    // Лок не IRQ-safe сам по себе: если прерваться под ним, обработчик
-    // может попытаться взять его снова на этом же ядре.
+    // The lock is not IRQ-safe by itself: if interrupted while holding it,
+    // the handler may try to take it again on the same core.
     let d = irq_save();
     let r = {
         let mut guard = GIC.lock();
@@ -560,7 +561,7 @@ fn with<R>(f: impl FnOnce(&mut GicV3) -> R) -> Option<R> {
     r
 }
 
-/// Сырой номер прерывания → `IntId`.
+/// Raw interrupt number → `IntId`.
 fn intid_of(n: u32) -> Option<IntId> {
     match n {
         0..=15 => Some(IntId::sgi(n)),
@@ -570,13 +571,13 @@ fn intid_of(n: u32) -> Option<IntId> {
     }
 }
 
-/// Инициализация распределителя (один раз, на загрузочном ядре).
+/// Initialize the distributor (once, on the boot core).
 ///
-/// `cpu_count` — число редистрибьюторов (обычно число CPU из DTB).
+/// `cpu_count` is the number of redistributors (usually the CPU count from the DTB).
 pub fn init_distributor(gicd: usize, gicr: usize, cpu_count: usize) {
-    // `gic_v4 = true` включает автоопределение шага кадров по
-    // GICR_TYPER.VLPIS, как в arm-gic: 0x20000 для GICv3 и 0x40000 для
-    // реализации с виртуальными LPI.
+    // `gic_v4 = true` enables automatic detection of the frame stride via
+    // GICR_TYPER.VLPIS, as in arm-gic: 0x20000 for GICv3 and 0x40000 for an
+    // implementation with virtual LPIs.
     let stride = redistributor_window_size(gicr, true);
     GICR_BASE.store(gicr, Ordering::Release);
     GICR_STRIDE.store(stride, Ordering::Release);
@@ -588,9 +589,9 @@ pub fn init_distributor(gicd: usize, gicr: usize, cpu_count: usize) {
     *GIC.lock() = Some(gic);
 }
 
-/// Найти кадр редистрибьютора по MPIDR текущего CPU и запомнить соответствие.
-/// Возвращает `false`, если affinity не найден (тогда используется линейный
-/// индекс — как в QEMU virt).
+/// Find the redistributor frame by the MPIDR of the current CPU and remember the mapping.
+/// Returns `false` if the affinity is not found (then a linear index is used,
+/// as in QEMU virt).
 pub fn bind_redistributor(cpu: usize, mpidr: u64) -> bool {
     if cpu >= crate::config::MAX_CPUS {
         return false;
@@ -613,16 +614,16 @@ pub fn bind_redistributor(cpu: usize, mpidr: u64) -> bool {
     false
 }
 
-/// Инициализация редистрибьютора и CPU-интерфейса текущего ядра.
+/// Initialize the redistributor and CPU interface of the current core.
 ///
-/// `_mpidr` оставлен для совместимости API: `arm-gic` адресует
-/// редистрибьюторы линейным индексом `cpu`.
+/// `_mpidr` is kept for API compatibility: `arm-gic` addresses
+/// redistributors by the linear index `cpu`.
 pub fn init_cpu(cpu: usize, mpidr: u64) -> bool {
     if cpu >= CPU_COUNT.load(Ordering::Relaxed) {
         return false;
     }
-    // На реальном железе порядок GICR не обязан совпадать с DTB; привязка
-    // по affinity гарантирует, что SGI/PPI попадут в редистрибьютор этого ядра.
+    // On real hardware the GICR order need not match the DTB; binding
+    // by affinity ensures that SGI/PPI reach this core's redistributor.
     if !bind_redistributor(cpu, mpidr) && GICR_MAP[cpu].load(Ordering::Acquire) == NO_FRAME {
         crate::kprintln!("gic: no GICR frame for CPU {} (mpidr {:#x}), using linear index", cpu, mpidr);
     }
@@ -632,9 +633,9 @@ pub fn init_cpu(cpu: usize, mpidr: u64) -> bool {
         match guard.as_mut() {
             None => false,
             Some(gic) => {
-                // Первый вызов конфигурирует дистрибьютор и все
-                // редистрибьюторы, последующие — только редистрибьютор и
-                // ICC-регистры своего CPU.
+                // The first call configures the distributor and all
+                // redistributors; subsequent calls configure only the
+                // redistributor and ICC registers of their own CPU.
                 let first = !DIST_READY.swap(true, Ordering::AcqRel);
                 if first {
                     gic.setup(cpu);
@@ -643,11 +644,11 @@ pub fn init_cpu(cpu: usize, mpidr: u64) -> bool {
                     GicV3::enable_group1(true);
                 }
 
-                // ICC_PMR_EL1: пропускать все приоритеты (как раньше 0xff).
+                // ICC_PMR_EL1: let all priorities through (0xff as before).
                 GicV3::set_priority_mask(0xff);
 
-                // SGI 0..15 должны быть разрешены в GICR_ISENABLER0: на них
-                // опираются межъядерные прерывания (IPI_RESCHED).
+                // SGI 0..15 must be enabled in GICR_ISENABLER0: inter-core
+                // interrupts (IPI_RESCHED) rely on them.
                 for i in 0..IntId::SGI_COUNT {
                     gic.enable_interrupt(IntId::sgi(i), Some(cpu), true);
                 }
@@ -659,7 +660,7 @@ pub fn init_cpu(cpu: usize, mpidr: u64) -> bool {
     ok
 }
 
-/// Включить PPI/SGI на ядре `cpu` (редистрибьютор уже разбужен).
+/// Enable PPI/SGI on core `cpu` (the redistributor is already awake).
 pub fn enable_percpu(cpu: usize, intid: u32, prio: u8) {
     let Some(id) = intid_of(intid) else {
         return;
@@ -671,7 +672,7 @@ pub fn enable_percpu(cpu: usize, intid: u32, prio: u8) {
     });
 }
 
-/// Включить SPI и направить его на ядро с указанным MPIDR.
+/// Enable an SPI and route it to the core with the given MPIDR.
 pub fn enable_spi(intid: u32, prio: u8, target_mpidr: u64) {
     let Some(id) = intid_of(intid) else {
         return;
@@ -695,14 +696,14 @@ pub fn disable_spi(intid: u32) {
     }
 }
 
-/// Выключить PPI/SGI на заданном ядре (для device IRQ общего вида).
+/// Disable PPI/SGI on the given core (for generic device IRQs).
 pub fn disable_percpu(cpu: usize, intid: u32) {
     if let Some(id) = intid_of(intid) {
         let _ = with(|gic| gic.enable_interrupt(id, Some(cpu), false));
     }
 }
 
-/// Подтвердить прерывание (ICC_IAR1_EL1). `1023` — прерываний нет.
+/// Acknowledge an interrupt (ICC_IAR1_EL1). `1023` means no interrupt.
 #[inline]
 pub fn ack() -> u32 {
     match GicV3::get_and_acknowledge_interrupt(InterruptGroup::Group1) {
@@ -711,7 +712,7 @@ pub fn ack() -> u32 {
     }
 }
 
-/// Завершить прерывание (ICC_EOIR1_EL1).
+/// End an interrupt (ICC_EOIR1_EL1).
 #[inline]
 pub fn eoi(iar: u32) {
     if let Some(id) = intid_of(iar) {
@@ -719,7 +720,7 @@ pub fn eoi(iar: u32) {
     }
 }
 
-/// Послать SGI ядру с заданным MPIDR (Aff0 < 16).
+/// Send an SGI to the core with the given MPIDR (Aff0 < 16).
 pub fn send_sgi(target_mpidr: u64, intid: u32) {
     let aff0 = target_mpidr & 0xf;
     if intid >= IntId::SGI_COUNT || (target_mpidr & 0xff) >= 16 {

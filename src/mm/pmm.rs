@@ -1,18 +1,18 @@
-//! Физический аллокатор: bump + free list (односвязный, внутри свободных страниц).
-//! Страницы обнуляются при выделении.
+//! Physical allocator: bump + free list (singly linked, inside free pages).
+//! Pages are zeroed on allocation.
 //!
-//! Для каждой физической страницы ведётся счётчик ссылок (`u8`). Это нужно
-//! для COW/fork и shared-страниц, а также позволяет обнаружить double-free:
-//! повторное освобождение не возвращает страницу в free list.
-//! Таблица refcount выделяется из PMM при инициализации (2 MiB на 8 GiB RAM).
-//! Работает и до включения MMU, и после (память ядра — identity).
+//! Each physical page has a reference counter (`u8`). This is needed
+//! for COW/fork and shared pages, and also makes it possible to detect double-free:
+//! a repeated free does not return the page to the free list.
+//! The refcount table is allocated from the PMM during initialization (2 MiB per 8 GiB RAM).
+//! Works both before and after the MMU is enabled (kernel memory is identity-mapped).
 use super::range::{self, align_up, Range};
 use crate::config::{PAGE_SIZE, PMM_MAX_RANGES};
 use crate::sync::SpinLock;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Сколько double-free обнаружено (для самотестов/диагностики).
+/// How many double-frees have been detected (for self-tests/diagnostics).
 static DOUBLE_FREES: AtomicU64 = AtomicU64::new(0);
 
 struct Pmm {
@@ -23,10 +23,10 @@ struct Pmm {
     free_head: usize,
     free_count: usize,
     total_pages: usize,
-    /// Исходные диапазоны RAM (для проверки, что PA принадлежит памяти).
+    /// Original RAM ranges (to verify that a PA belongs to memory).
     ram: [Range; PMM_MAX_RANGES],
     ram_n: usize,
-    /// Таблица refcount: индекс = (pa >> 12) - ref_first_page.
+    /// Refcount table: index = (pa >> 12) - ref_first_page.
     refs: *mut u8,
     ref_first_page: usize,
     ref_pages: usize,
@@ -66,8 +66,8 @@ impl Pmm {
         Some(pa)
     }
 
-    /// Выделить n страниц подряд из bump-области с выравниванием align страниц.
-    /// Пропущенные страницы (выравнивание, хвосты) уходят в free list.
+    /// Allocate n consecutive pages from the bump area with align-page alignment.
+    /// Skipped pages (alignment, tails) go into the free list.
     fn bump(&mut self, n: usize, align: usize) -> Option<usize> {
         while self.cur < self.n {
             let r = self.ranges[self.cur];
@@ -84,7 +84,7 @@ impl Pmm {
                     return Some(start);
                 }
             }
-            // диапазон не подошёл: остаток отдаём в free list и идём дальше
+            // range did not fit: give the remainder to the free list and move on
             let mut a = from;
             while a < r.end {
                 self.push_free(a);
@@ -129,16 +129,16 @@ impl Pmm {
     }
 }
 
-/// `mem` — RAM, `reserved` — всё, что нельзя выдавать (DTB, initrd, ядро,
-/// memreserve, reserved-memory включая no-map). Возвращает `false`, если
-/// список диапазонов переполнился (часть памяти потеряна — безопасно, но
-/// диагностика важна для 8-GiB устройств).
+/// `mem` — RAM, `reserved` — everything that must not be handed out (DTB, initrd, kernel,
+/// memreserve, reserved-memory including no-map). Returns `false` if the
+/// range list overflowed (some memory is lost — safe, but
+/// diagnostics matter for 8-GiB devices).
 pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
     let mut p = PMM.lock();
     p.n = 0;
     let mut n = 0;
     let mut ok = true;
-    // Запомнить исходные диапазоны RAM (page-aligned наружу).
+    // Remember the original RAM ranges (page-aligned outward).
     p.ram_n = 0;
     let mut rn = 0;
     for r in mem {
@@ -176,7 +176,7 @@ pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
     }
     p.total_pages = total;
 
-    // Таблица refcount покрывает диапазон [min_page, max_page) физической RAM.
+    // The refcount table covers the range [min_page, max_page) of physical RAM.
     p.refs = core::ptr::null_mut();
     p.ref_pages = 0;
     p.ref_first_page = 0;
@@ -188,8 +188,8 @@ pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
             max = max.max(r.end >> 12);
         }
         let span = max.saturating_sub(min);
-        // Разумный предел: 64M страниц (256 GiB физического адресного
-        // пространства) => 64 MiB refcount. Для SM6375 это << 1 MiB.
+        // Reasonable limit: 64M pages (256 GiB of physical address
+        // space) => 64 MiB of refcount. For SM6375 this is << 1 MiB.
         if span != 0 && span <= 64 * 1024 * 1024 {
             let table_pages = (span + PAGE_SIZE - 1) / PAGE_SIZE;
             if let Some(pa) = p.bump(table_pages, 1) {
@@ -203,13 +203,13 @@ pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
     ok
 }
 
-/// Счётчик ссылок страницы (None — адрес вне RAM/таблицы).
+/// Page reference counter (None — address outside RAM/table).
 pub fn refcount(pa: usize) -> Option<u8> {
     let p = PMM.lock();
     p.ref_slot(pa).map(|s| unsafe { read_volatile(s) })
 }
 
-/// Число обнаруженных double-free.
+/// Number of detected double-frees.
 pub fn double_frees() -> u64 {
     DOUBLE_FREES.load(Ordering::Relaxed)
 }
@@ -232,7 +232,7 @@ pub fn alloc_page() -> Option<usize> {
     Some(pa)
 }
 
-/// n физически непрерывных страниц, выравнивание align_pages страниц (степень 2).
+/// n physically contiguous pages, alignment of align_pages pages (power of 2).
 pub fn alloc_contiguous(n: usize, align_pages: usize) -> Option<usize> {
     if n == 0 || !align_pages.is_power_of_two() {
         return None;
@@ -249,8 +249,8 @@ pub fn alloc_contiguous(n: usize, align_pages: usize) -> Option<usize> {
     Some(pa)
 }
 
-/// Освободить одну страницу. Возвращает `false`, если это double-free
-/// (страница не попала в free list).
+/// Free one page. Returns `false` if this was a double-free
+/// (the page did not go into the free list).
 pub fn free_page(pa: usize) -> bool {
     if pa == 0 || pa & (PAGE_SIZE - 1) != 0 {
         return false;
@@ -267,7 +267,7 @@ fn free_inner(pa: usize, n: usize) -> bool {
             Some(slot) => {
                 let r = unsafe { read_volatile(slot) };
                 if r == 0 {
-                    // Double-free или освобождение зарезервированной страницы.
+                    // Double-free or freeing a reserved page.
                     DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
                     all_ok = false;
                     continue;
@@ -278,7 +278,7 @@ fn free_inner(pa: usize, n: usize) -> bool {
                 }
             }
             None => {
-                // Адрес вне RAM (например, MMIO) — игнорируем.
+                // Address outside RAM (for example MMIO) — ignore.
                 all_ok = false;
             }
         }
@@ -290,15 +290,15 @@ pub fn free_contiguous(pa: usize, n: usize) {
     let _ = free_inner(pa, n);
 }
 
-/// (всего страниц под управлением PMM, свободных страниц)
+/// (total pages managed by the PMM, free pages)
 pub fn stats() -> (usize, usize) {
     let p = PMM.lock();
     (p.total_pages, p.free_count + p.bump_remaining_pages())
 }
 
-/// Принадлежит ли физический адрес исходной RAM (а не MMIO-окну).
-/// Используется `device_create`, чтобы не дать замапить память ядра/процессов
-/// как устройство.
+/// Whether the physical address belongs to the original RAM (not an MMIO window).
+/// Used by `device_create` to prevent mapping kernel/process memory
+/// as a device.
 pub fn in_ram(pa: usize) -> bool {
     let p = PMM.lock();
     for i in 0..p.ram_n {
@@ -310,8 +310,8 @@ pub fn in_ram(pa: usize) -> bool {
     false
 }
 
-/// Диапазон [первый диапазон .. bump-курсор): всё, что выдавалось из bump —
-/// нужен для очистки кэша таблиц страниц до включения MMU.
+/// Range [first range .. bump cursor): everything handed out from the bump —
+/// needed to clean the page-table cache before enabling the MMU.
 pub fn bump_span() -> Range {
     let p = PMM.lock();
     if p.n == 0 {

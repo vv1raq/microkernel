@@ -5,12 +5,12 @@ pub mod input;
 pub mod uart;
 pub use console::{_emergency_print, _print, write_bytes};
 
-/// Прочитать один байт ввода (неблокирующе).
+/// Read a single input byte (non-blocking).
 pub fn read_byte() -> Option<u8> {
     input::pop()
 }
 
-/// Есть ли ввод в буфере.
+/// Whether there is input in the buffer.
 pub fn input_available() -> usize {
     input::available()
 }

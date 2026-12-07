@@ -1,5 +1,5 @@
-//! Спинлок без RAII: нужен планировщику, где лок берётся в одном потоке,
-//! а отпускается уже после переключения стека (в другом).
+//! Spinlock without RAII: needed by the scheduler, where the lock is acquired
+//! in one thread and released after a stack switch (in another).
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub struct RawSpin {

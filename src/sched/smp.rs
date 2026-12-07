@@ -1,4 +1,4 @@
-//! SMP: per-CPU состояние, глобальный лок планировщика, PSCI CPU_ON, IPI через SGI.
+//! SMP: per-CPU state, global scheduler lock, PSCI CPU_ON, IPI via SGI.
 use crate::arch::aarch64::cpu;
 use crate::config;
 use crate::drivers::{gic, timer};
@@ -16,13 +16,13 @@ pub const NO_THREAD: usize = usize::MAX;
 pub struct PerCpu {
     pub id: usize,
     pub mpidr: u64,
-    /// Текущий поток (защищено SCHED_LOCK).
+    /// Current thread (protected by SCHED_LOCK).
     pub current: usize,
     pub idle: usize,
-    /// Поток, с которого только что переключились (стадия 2 переключения).
+    /// Thread that was just switched away from (stage 2 of the switch).
     pub prev: usize,
     pub online: AtomicBool,
-    /// Тики, обработанные этим CPU (per-CPU время).
+    /// Ticks handled by this CPU (per-CPU time).
     pub ticks: AtomicU64,
 }
 
@@ -42,9 +42,9 @@ static CPUS: [CpuCell; config::MAX_CPUS] = [CPU_INIT; config::MAX_CPUS];
 static MPIDRS: [AtomicU64; config::MAX_CPUS] = [const { AtomicU64::new(0) }; config::MAX_CPUS];
 static NCPUS: AtomicUsize = AtomicUsize::new(1);
 static BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
-static PSCI: AtomicU8 = AtomicU8::new(0); // 0 нет, 1 hvc, 2 smc
+static PSCI: AtomicU8 = AtomicU8::new(0); // 0 none, 1 hvc, 2 smc
 
-/// Единственный глобальный лок планировщика.
+/// The single global scheduler lock.
 static SCHED_LOCK: RawSpin = RawSpin::new();
 
 pub fn lock_irq() -> u64 {
@@ -56,7 +56,7 @@ pub fn unlock_irq(d: u64) {
     SCHED_LOCK.unlock();
     irq_restore(d);
 }
-/// Отпустить лок, не трогая IRQ (его снимает хвост переключения контекста).
+/// Release the lock without touching IRQ (the context-switch tail clears it).
 pub fn raw_unlock() {
     SCHED_LOCK.unlock();
 }
@@ -64,7 +64,7 @@ pub fn raw_lock() {
     SCHED_LOCK.lock();
 }
 
-/// Состояние текущего ядра (через TPIDR_EL1). Ядро обращается только к своему.
+/// State of the current core (via TPIDR_EL1). The kernel only accesses its own.
 pub fn this() -> &'static mut PerCpu {
     let p: usize;
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) p, options(nomem, nostack, preserves_flags)) };
@@ -93,7 +93,7 @@ pub fn cpu_mpidr(id: usize) -> u64 {
     MPIDRS[id].load(Ordering::Relaxed)
 }
 
-/// Тики, обработанные CPU `id` (диагностика/самотесты).
+/// Ticks handled by CPU `id` (diagnostics/selftests).
 pub fn cpu_ticks(id: usize) -> u64 {
     if id >= config::MAX_CPUS {
         return 0;
@@ -116,7 +116,7 @@ fn setup_cpu(id: usize, mpidr: u64) {
     set_tpidr(c);
 }
 
-/// Определить список CPU и PSCI из DTB, привязать загрузочное ядро.
+/// Determine the CPU list and PSCI from the DTB, and bind the boot core.
 pub fn init_boot_cpu(fdt: Option<&Fdt>) {
     let boot_aff = cpu::mpidr() & gic::AFF_MASK;
     let mut list = [0u64; config::MAX_CPUS];
@@ -157,7 +157,7 @@ pub fn send_ipi(target: usize, intid: u32) {
     gic::send_sgi(cpu_mpidr(target), intid);
 }
 
-/// Разбудить остальные ядра для перепланирования.
+/// Wake the other cores to reschedule.
 pub fn kick_others() {
     let me = this_id();
     for i in 0..cpu_count() {
@@ -197,17 +197,18 @@ extern "C" {
     static secondary_code_end: u8;
 }
 
-/// Почистить кэш данных для кода/данных, которые будет исполнять вторичное
-/// ядро до включения MMU и кэшей. PSCI не делает это за нас: на реальном
-/// Cortex-A78/A55 грязные строки от boot-CPU могут дать stale-инструкции.
+/// Clean the data cache for code/data that the secondary core will execute
+/// before the MMU and caches are enabled. PSCI does not do this for us: on real
+/// Cortex-A78/A55 hardware, dirty lines from the boot CPU can produce stale
+/// instructions.
 fn clean_secondary_region(stack: usize, stack_top: usize) {
     let start = secondary_entry as usize;
     let end = core::ptr::addr_of!(secondary_code_end) as usize;
     crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
-    // Стек выделен и обнулён boot-CPU: его строки тоже нужно сбросить.
+    // The stack was allocated and zeroed by the boot CPU: its lines must be flushed too.
     crate::arch::aarch64::cache::clean_inval_dcache_range(stack, stack_top);
-    // Образ ядра целиком (таблицы страниц и .data), чтобы вторичное ядро
-    // увидело согласованное состояние после включения кэшей.
+    // The whole kernel image (page tables and .data), so the secondary core
+    // sees a consistent state after enabling caches.
     let img = mmu::kernel_image();
     crate::arch::aarch64::cache::clean_inval_dcache_range(img.start, img.end);
     let span = pmm::bump_span();
@@ -216,7 +217,7 @@ fn clean_secondary_region(stack: usize, stack_top: usize) {
     }
 }
 
-/// Поднять все вторичные ядра через PSCI CPU_ON. Возвращает число запущенных.
+/// Bring up all secondary cores via PSCI CPU_ON. Returns the number started.
 pub fn bring_up_secondaries() -> usize {
     let me = boot_cpu();
     let pages = config::KERNEL_STACK_SIZE / config::PAGE_SIZE;
@@ -238,7 +239,7 @@ pub fn bring_up_secondaries() -> usize {
         info.stack_top = (stack + config::KERNEL_STACK_SIZE) as u64;
         info.cpu = id as u64;
         let addr = info as *const SecondaryBoot as usize;
-        // вторичное ядро читает структуру и код с выключенными кэшами
+        // the secondary core reads the structure and code with caches disabled
         clean_secondary_region(raw, stack + config::KERNEL_STACK_SIZE);
         crate::arch::aarch64::cache::clean_inval_dcache_range(addr, addr + core::mem::size_of::<SecondaryBoot>());
         let rc = psci_call(PSCI_CPU_ON_64, cpu_mpidr(id), secondary_entry as usize as u64, addr as u64);
@@ -259,12 +260,12 @@ pub fn bring_up_secondaries() -> usize {
     started
 }
 
-/// Вход вторичного ядра из boot.S (MMU выключена, IRQ замаскированы).
+/// Secondary core entry from boot.S (MMU disabled, IRQ masked).
 #[no_mangle]
 pub extern "C" fn secondary_main(info: &SecondaryBoot) -> ! {
     let id = info.cpu as usize;
-    // Кэши включаем с полной очисткой: boot-CPU уже почистил образ, но
-    // таблицы могли обновиться после последней очистки.
+    // Enable caches with a full clean: the boot CPU already cleaned the image,
+    // but the page tables may have been updated since the last clean.
     mmu::enable_on_this_cpu(true);
     let mpidr = cpu::mpidr() & gic::AFF_MASK;
     setup_cpu(id, mpidr);

@@ -1,5 +1,5 @@
-/* База загрузки: 0x40080000 для QEMU virt; для реального устройства
- * LOAD_BASE=0x80080000 (кратно 2 MiB + 0x80000). Передаётся через build.rs. */
+/* Load base: 0x40080000 for QEMU virt; for a real device
+ * LOAD_BASE=0x80080000 (a multiple of 2 MiB + 0x80000). Passed via build.rs. */
 ENTRY(_start)
 
 KERNEL_BASE = DEFINED(LOAD_BASE) ? LOAD_BASE : 0x40080000;
@@ -40,7 +40,7 @@ SECTIONS
         __bss_end = .;
     }
 
-    /* Стек загрузки вне BSS, чтобы очистка BSS его не трогала. */
+    /* Boot stack outside BSS so that BSS clearing does not touch it. */
     .boot_stack (NOLOAD) : ALIGN(4K) {
         *(.boot_stack)
     }

@@ -1,8 +1,8 @@
 //! PHY: UFS, QMP/SS USB, HS USB, DSI.
 //!
-//! PHY-инициализация зависит от SoC; здесь выполняется поиск, маппинг и
-//! регистрация. Для UFS/USB добавлены базовые power_on/off hooks, которые
-//! используют reset/clock инфраструктуру, когда конкретные смещения известны.
+//! PHY initialization is SoC-dependent; here discovery, mapping and
+//! registration are performed. For UFS/USB basic power_on/off hooks are added that
+//! use the reset/clock infrastructure once the specific offsets are known.
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
 use crate::sync::SpinLock;
@@ -69,8 +69,8 @@ pub fn by_kind(kind: PhyKind) -> Option<Phy> {
     PHYS.lock().iter().flatten().copied().find(|p| p.kind == kind)
 }
 
-/// Пометить PHY включённым. Конкретные последовательности (PLL lock,
-/// калибровка) добавляются платформенным кодом UFS/USB/DSI.
+/// Mark the PHY as powered on. The specific sequences (PLL lock,
+/// calibration) are added by the UFS/USB/DSI platform code.
 pub fn power_on(kind: PhyKind) -> bool {
     let mut g = PHYS.lock();
     if let Some(p) = g.iter_mut().flatten().find(|p| p.kind == kind) {

@@ -1,8 +1,9 @@
-//! Консольный UART: PL011 (QEMU virt) или Qualcomm GENI (SM6375).
+//! Console UART: PL011 (QEMU virt) or Qualcomm GENI (SM6375).
 //!
-//! Адрес и тип UART известны только из DTB, поэтому до его разбора консоль
-//! молчит: писать «наугад» по адресу QEMU-шного PL011 на реальном устройстве
-//! недопустимо. `init_from_fdt` выбирает включённый узел по compatible.
+//! The UART address and type are only known from the DTB, so before it is
+//! parsed the console stays silent: writing "blindly" to the QEMU PL011 address
+//! on a real device is unacceptable. `init_from_fdt` picks the enabled node by
+//! compatible.
 use crate::config;
 use crate::drivers::uart::{Geni, Pl011};
 use crate::fdt::Fdt;
@@ -10,8 +11,8 @@ use crate::sync::irq::{irq_restore, irq_save};
 use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
-/// Сериализует доступ к RX FIFO между IRQ и резервным polling. Без этого
-/// два потребителя могут «украсть» байты друг у друга и потерять символы.
+/// Serializes RX FIFO access between IRQ and fallback polling. Without this,
+/// two consumers can "steal" bytes from each other and lose characters.
 static RX_LOCK: SpinLock<()> = SpinLock::new(());
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,7 +47,7 @@ fn install(k: Kind, base: usize, size: usize) {
     }
 }
 
-/// Первый включённый (status не "disabled") узел с заданным compatible.
+/// First enabled (status not "disabled") node with the given compatible.
 fn find(fdt: &Fdt, compat: &str) -> Option<(u64, u64)> {
     let mut r = None;
     fdt.walk(|n| {
@@ -65,7 +66,7 @@ fn find(fdt: &Fdt, compat: &str) -> Option<(u64, u64)> {
     r
 }
 
-/// Выбрать консоль из DTB. Без DTB сохраняется совместимость с QEMU virt.
+/// Select the console from the DTB. Without a DTB, QEMU virt compatibility is kept.
 pub fn init_from_fdt(fdt: Option<&Fdt>) {
     let Some(fdt) = fdt else {
         install(Kind::Pl011, config::QEMU_UART_BASE, 0x1000);
@@ -75,8 +76,8 @@ pub fn init_from_fdt(fdt: Option<&Fdt>) {
         install(Kind::Pl011, base as usize, size as usize);
         return;
     }
-    // msm-geni-console — узел консоли на veux (0x4c8c000); serial-hs может
-    // быть включён для другого порта, поэтому он последний.
+    // msm-geni-console is the console node on veux (0x4c8c000); serial-hs may
+    // be enabled for another port, so it comes last.
     for compat in [
         "qcom,msm-geni-console",
         "qcom,geni-debug-uart",
@@ -88,7 +89,7 @@ pub fn init_from_fdt(fdt: Option<&Fdt>) {
             return;
         }
     }
-    // DTB есть, но UART в нём не включён: молчим (нужно включить узел в DTB).
+    // The DTB exists, but UART is not enabled in it: stay silent (the node must be enabled in the DTB).
     install(Kind::None, 0, 0);
 }
 
@@ -113,7 +114,7 @@ pub fn name() -> &'static str {
 }
 
 fn geni_write(g: &Geni, bytes: &[u8]) {
-    // \n → \r\n с буфером на стеке (аллокаций в ядре нет).
+    // \n → \r\n with a stack buffer (no allocations in the kernel).
     let mut buf = [0u8; 64];
     let mut n = 0usize;
     for &b in bytes {
@@ -157,8 +158,8 @@ pub fn write_bytes(bytes: &[u8]) {
     }
 }
 
-/// Включить приём по прерыванию. Возвращает INTID, который нужно разрешить
-/// в GIC, либо `None`, если UART или его IRQ в DTB отсутствуют.
+/// Enable interrupt-driven reception. Returns the INTID that must be enabled
+/// in the GIC, or `None` if the UART or its IRQ is missing from the DTB.
 pub fn init_rx(fdt: Option<&Fdt>) -> Option<u32> {
     let fdt = fdt?;
     let (k, compat) = match kind() {
@@ -193,7 +194,7 @@ pub fn init_rx(fdt: Option<&Fdt>) -> Option<u32> {
     Some(irq)
 }
 
-/// INTID, на котором включён приём (0 — приём не настроен).
+/// INTID on which reception is enabled (0 — reception not configured).
 pub fn rx_irq() -> Option<u32> {
     match RX_IRQ.load(Ordering::Acquire) {
         0 => None,
@@ -201,8 +202,8 @@ pub fn rx_irq() -> Option<u32> {
     }
 }
 
-/// Аварийный/резервный опрос RX (например, если GIC не доставил IRQ).
-/// Возвращает число принятых байт.
+/// Emergency/fallback RX polling (for example, if the GIC did not deliver the IRQ).
+/// Returns the number of bytes received.
 fn drain_rx() -> usize {
     let d = irq_save();
     let _g = RX_LOCK.lock();
@@ -219,7 +220,7 @@ pub fn poll_rx() -> usize {
     drain_rx()
 }
 
-/// Обработчик IRQ UART (регистрируется в `arch::irq`).
+/// UART IRQ handler (registered in `arch::irq`).
 pub fn irq_handler() {
     drain_rx();
 }

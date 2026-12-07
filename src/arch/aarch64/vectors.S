@@ -1,7 +1,7 @@
-// Таблица векторов EL1. Вход: резервируем TrapFrame (304 байта) на стеке,
-// сохраняем x0,x1, кладём номер вектора в x0 и прыгаем в общий обработчик.
+// EL1 vector table. Entry: reserve a TrapFrame (304 bytes) on the stack,
+// save x0,x1, put the vector number in x0 and jump to the common handler.
 // TrapFrame: x0..x30 (0..247), sp@248, elr@256, spsr@264, esr@272, far@280,
-// sp_el0@288 (288..295 — резерв до 16-байтного выравнивания).
+// sp_el0@288 (288..295 — reserved up to 16-byte alignment).
 
 .macro vector idx, handler
     .balign 0x80
@@ -93,8 +93,8 @@ exc_common:
 1:  wfe
     b       1b
 
-// IRQ: после возврата из irq_dispatch (возможно, после переключения потоков)
-// восстанавливаем кадр этого же стека и делаем eret.
+// IRQ: after returning from irq_dispatch (possibly after a thread switch)
+// restore the frame of this same stack and do an eret.
 irq_common:
     save_regs
     mov     x0, sp
@@ -102,20 +102,20 @@ irq_common:
     restore_regs
     eret
 
-// SVC (вектор 4 — Current EL/SPx, вектор 8 — Lower EL/AArch64).
-// svc_dispatch проверяет ESR.EC; не-SVC синхронные исключения уходят в
-// общий обработчик. Результат вызова уже лежит в frame.x[0].
+// SVC (vector 4 — Current EL/SPx, vector 8 — Lower EL/AArch64).
+// svc_dispatch checks ESR.EC; non-SVC synchronous exceptions go to the
+// common handler. The result of the call is already in frame.x[0].
 svc_common:
     save_regs
-    mov     x1, x0              // номер вектора (0..15)
+    mov     x1, x0              // vector number (0..15)
     mov     x0, sp
     bl      svc_dispatch
     restore_regs
     eret
 
-// Первый вход пользовательского потока: x0 = адрес готового TrapFrame,
-// SP уже указывает на стек ядра этого потока. После восстановления кадра
-// SP_EL1 поднимается к вершине стека, а eret уходит в EL0.
+// First entry of a user thread: x0 = address of a prepared TrapFrame,
+// SP already points to this thread's kernel stack. After restoring the frame
+// SP_EL1 is raised to the top of the stack, and eret goes to EL0.
 .global user_enter
 user_enter:
     mov     sp, x0

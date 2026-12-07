@@ -1,14 +1,14 @@
-//! Минимальная EXT2-совместимая файловая система.
+//! Minimal EXT2-compatible filesystem.
 //!
-//! Поддерживается формат EXT2 (rev 1): суперблок, group descriptor, block/inode
-//! bitmap, inode table, direct + single-indirect блоки, корневой каталог.
-//! Структуры на диске совместимы с `e2fsprogs` (проверяется `dumpe2fs`).
-//! ФС монтирует существующий EXT2 либо форматирует пустое устройство.
-//! Без блочного устройства используется RAM-диск на 4 MiB.
+//! Supports the EXT2 format (rev 1): superblock, group descriptor, block/inode
+//! bitmap, inode table, direct + single-indirect blocks, root directory.
+//! The on-disk structures are compatible with `e2fsprogs` (verified by `dumpe2fs`).
+//! The FS mounts an existing EXT2 or formats an empty device.
+//! Without a block device it uses a 4 MiB RAM disk.
 //!
-//! Ограничения: плоский корень (без подкаталогов), имена ≤255, один group
-//! descriptor (до 32768 блоков по 4 KiB = 128 MiB), файлы до 12 direct +
-//! 1024 indirect блоков.
+//! Limitations: flat root (no subdirectories), names ≤255, a single group
+//! descriptor (up to 32768 blocks of 4 KiB = 128 MiB), files up to 12 direct +
+//! 1024 indirect blocks.
 
 use crate::drivers::block;
 use crate::sync::SpinLock;
@@ -49,12 +49,12 @@ struct Geometry {
     inodes_per_group: u32,
     first_data_block: u32,
     inode_size: usize,
-    /// Group descriptor block (block 1 при block_size > 1024).
+    /// Group descriptor block (block 1 when block_size > 1024).
     gd_block: u32,
     block_bitmap: u32,
     inode_bitmap: u32,
     inode_table: u32,
-    /// Первый свободный блок для данных (после служебных).
+    /// First free block for data (after the metadata blocks).
     data_start: u32,
 }
 
@@ -77,7 +77,7 @@ struct Fs {
     g: Geometry,
     disk: bool,
     mounted: bool,
-    /// RAM-диск для QEMU без virtio-blk.
+    /// RAM disk for QEMU without virtio-blk.
     ram: [u8; RAM_BLOCKS * BS],
 }
 
@@ -129,8 +129,8 @@ impl Fs {
         let off = block as usize * self.g.block_size;
         let (bs, size) = (self.g.block_size, out.len().min(self.g.block_size));
         self.raw_read(off, &mut out[..size])?;
-        // Остаток буфера (если block_size < BS) обнуляем, чтобы парсеры
-        // каталога не читали мусор за границей блока.
+        // Zero the remainder of the buffer (if block_size < BS) so directory
+        // parsers don't read garbage past the block boundary.
         if bs < out.len() {
             out[bs..].fill(0);
         }
@@ -159,15 +159,15 @@ impl Fs {
         Ok(sb)
     }
 
-    /// Прочитать геометрию. Err — это EXT2, но неподдерживаемый.
+    /// Read the geometry. Err means it is EXT2 but unsupported.
     fn probe(&mut self) -> Result<bool, isize> {
         let sb = self.read_super_raw()?;
         if rd16(&sb, 56) != EXT2_MAGIC {
             return Ok(false);
         }
         let incompat = rd32(&sb, 96);
-        // FILETYPE (0x2) поддержан. extent (0x40), 64bit (0x80), meta_bg
-        // (0x10), journal (0x4) — нет.
+        // FILETYPE (0x2) is supported. extent (0x40), 64bit (0x80), meta_bg
+        // (0x10), journal (0x4) — are not.
         if incompat & (0x4 | 0x10 | 0x40 | 0x80) != 0 {
             crate::kprintln!("ext2: unsupported incompat features {:#x}", incompat);
             return Err(abi::ENOSYS);
@@ -186,7 +186,7 @@ impl Fs {
             return Err(abi::ENOSYS);
         }
         let first_data_block = rd32(&sb, 20);
-        // data_start вычисляется после group descriptor (ниже).
+        // data_start is computed after the group descriptor (below).
         self.g = Geometry {
             block_size,
             blocks_count: rd32(&sb, 4),
@@ -230,7 +230,7 @@ impl Fs {
         } else {
             RAM_BLOCKS as u32
         };
-        // Один group descriptor: не больше 8 * block_size блоков.
+        // One group descriptor: no more than 8 * block_size blocks.
         let blocks_count = total_blocks.min((8 * block_size) as u32).max(32);
         let inodes_count = 128u32;
         let bpg = blocks_count;
@@ -258,14 +258,14 @@ impl Fs {
             data_start,
         };
 
-        // superblock (1024 байта по смещению 1024)
+        // superblock (1024 bytes at offset 1024)
         let mut sb = [0u8; 1024];
         wr32(&mut sb, 0, inodes_count);
         wr32(&mut sb, 4, blocks_count);
         wr32(&mut sb, 8, 0); // r_blocks
         wr32(&mut sb, 12, blocks_count - data_start);
-        // inodes 1..10 зарезервированы (bad blocks, quota/resize и т.п.);
-        // root — inode 2; первый пользовательский — 11 (first_ino).
+        // inodes 1..10 are reserved (bad blocks, quota/resize, etc.);
+        // root is inode 2; the first user inode is 11 (first_ino).
         wr32(&mut sb, 16, inodes_count - 10);
         wr32(&mut sb, 20, first_data);
         wr32(&mut sb, 24, 2); // log block size = 4 KiB
@@ -297,8 +297,8 @@ impl Fs {
         wr16(&mut gd, 16, 1); // used dirs
         self.write_block(gd_block, &gd)?;
 
-        // block bitmap: boot/super/gd/bitmaps/inode table/root — заняты,
-        // хвост за blocks_count помечен как занятый (padding).
+        // block bitmap: boot/super/gd/bitmaps/inode table/root are occupied,
+        // the tail past blocks_count is marked busy (padding).
         let mut bm = [0u8; BS];
         for b in 0..data_start {
             bm[(b / 8) as usize] |= 1 << (b % 8);
@@ -308,7 +308,7 @@ impl Fs {
         }
         self.write_block(block_bitmap, &bm)?;
 
-        // inode bitmap: 1..10 зарезервированы (root — 2), хвост — padding.
+        // inode bitmap: 1..10 are reserved (root is 2), the tail is padding.
         let mut im = [0u8; BS];
         for ino in 1..=10usize {
             let idx = ino - 1;
@@ -332,7 +332,7 @@ impl Fs {
         root.block[0] = root_block;
         self.write_inode_data(&root)?;
 
-        // корневой каталог: "." и ".."
+        // root directory: "." and ".."
         let mut dir = [0u8; BS];
         dir[0..4].copy_from_slice(&ROOT_INO.to_le_bytes());
         wr16(&mut dir, 4, 12);
@@ -366,8 +366,8 @@ impl Fs {
                 }
                 Ok(false) => {
                     if block::is_partition() {
-                        // Не форматируем выбранный GPT-раздел: это может быть
-                        // userdata с f2fs/ext4. Нужен явный EXT2-раздел.
+                        // Don't format the selected GPT partition: it may be
+                        // userdata with f2fs/ext4. An explicit EXT2 partition is needed.
                         crate::kprintln!("ext2: selected partition has no EXT2 magic, not formatting");
                         self.mounted = false;
                     } else {
@@ -454,8 +454,8 @@ impl Fs {
         let fdb = self.g.first_data_block as usize;
 
         for b in start..end {
-            // В EXT2 бит N block bitmap соответствует блоку first_data_block+N
-            // (для 1 KiB ФС это сдвиг на 1, для 4 KiB — 0).
+            // In EXT2, block bitmap bit N corresponds to block first_data_block+N
+            // (for a 1 KiB FS this is an offset of 1, for 4 KiB it is 0).
             let bi = b.saturating_sub(fdb);
             let bit = 1u8 << (bi % 8);
             if bm[bi / 8] & bit == 0 {
@@ -593,7 +593,7 @@ impl Fs {
                     break;
                 }
                 if eino == 0 && rec >= need {
-                    // Переиспользовать удалённую запись.
+                    // Reuse a deleted entry.
                     wr32(&mut b, p, ino);
                     wr16(&mut b, p + 4, rec as u16);
                     b[p + 6] = name.len() as u8;
@@ -604,7 +604,7 @@ impl Fs {
                 }
                 let used = if eino == 0 { 0 } else { (8 + b[p + 6] as usize + 3) & !3 };
                 if eino != 0 && rec >= need + used {
-                    // Разрезать запись: новая запись — сразу после неё.
+                    // Split the entry: the new entry goes right after it.
                     let at = p + used;
                     let newrec = rec - used;
                     wr16(&mut b, p + 4, used as u16);
@@ -620,7 +620,7 @@ impl Fs {
             }
             i += 1;
         }
-        // Нет места: добавить новый блок каталога.
+        // No space: add a new directory block.
         let _ = last_block;
         let newb = self.alloc_block()?;
         self.zero_block(newb)?;
@@ -887,8 +887,8 @@ impl Inode {
     }
 }
 
-// ---------- публичный API для VFS ----------
-/// Инициализация: монтирование EXT2 или форматирование пустого носителя.
+// ---------- public API for VFS ----------
+/// Initialization: mount EXT2 or format an empty medium.
 pub fn init() -> bool {
     let mut g = FS.lock();
     match g.mount() {

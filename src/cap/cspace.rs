@@ -1,8 +1,8 @@
-//! Таблица capability процесса (CSpace).
+//! Process capability table (CSpace).
 //!
-//! Слот: объект + права + badge + эпоха объекта на момент получения.
-//! `Handle` = (поколение слота << 8) | индекс. Закрытие слота увеличивает его
-//! поколение, поэтому устаревший handle не откроет чужую capability.
+//! Slot: object + rights + badge + object epoch at the time it was obtained.
+//! `Handle` = (slot generation << 8) | index. Closing a slot increments its
+//! generation, so a stale handle cannot open someone else's capability.
 use super::object::{self, ObjRef, ObjType};
 use super::{CapError, Rights};
 use crate::config;
@@ -26,7 +26,7 @@ impl Handle {
     }
 }
 
-/// Результат проверки capability.
+/// Result of a capability check.
 #[derive(Clone, Copy, Debug)]
 pub struct Cap {
     pub obj: ObjRef,
@@ -71,14 +71,14 @@ impl CSpace {
         }
     }
 
-    /// Проверить handle и жизнеспособность объекта/эпохи, без проверки прав.
+    /// Validate the handle and the liveness of the object/epoch, without checking rights.
     pub fn info(&self, h: Handle) -> Result<Cap, CapError> {
         let s = *self.get(h)?;
         let ty = object::check_any(s.obj, s.epoch)?;
         Ok(Cap { obj: s.obj, ty, rights: s.rights, badge: s.badge, epoch: s.epoch })
     }
 
-    /// Найти capability нужного типа с нужными правами.
+    /// Find a capability of the required type with the required rights.
     pub fn lookup(&self, h: Handle, ty: ObjType, need: Rights) -> Result<Cap, CapError> {
         let c = self.info(h)?;
         if c.ty != ty {
@@ -106,12 +106,12 @@ impl CSpace {
         Ok(Handle::new(idx, s.gen))
     }
 
-    /// Положить capability на объект в таблицу (берёт ссылку на объект).
+    /// Put a capability for the object into the table (takes a reference to the object).
     pub fn insert(&mut self, obj: ObjRef, rights: Rights, badge: u64) -> Result<Handle, CapError> {
         self.insert_inner(obj, rights, badge, None)
     }
 
-    /// То же для только что созданного объекта: при неудаче объект уничтожается.
+    /// Same thing for a freshly created object: on failure the object is destroyed.
     pub fn insert_new(&mut self, obj: ObjRef, rights: Rights, badge: u64) -> Result<Handle, CapError> {
         match self.insert_inner(obj, rights, badge, None) {
             Ok(h) => Ok(h),
@@ -122,7 +122,7 @@ impl CSpace {
         }
     }
 
-    /// Закрыть handle. Если это была последняя ссылка — объект освобождается.
+    /// Close the handle. If this was the last reference, the object is freed.
     pub fn close(&mut self, h: Handle) -> Result<(), CapError> {
         let obj = self.get(h)?.obj;
         self.free_slot(h.idx());
@@ -141,7 +141,7 @@ impl CSpace {
         self.count -= 1;
     }
 
-    /// Копия capability с теми же или меньшими правами. Нужны права DUP.
+    /// Copy of a capability with the same or fewer rights. Requires the DUP right.
     pub fn dup(&mut self, h: Handle, rights: Rights) -> Result<Handle, CapError> {
         let c = self.info(h)?;
         if !c.rights.contains(Rights::DUP) || !rights.subset_of(c.rights) {
@@ -150,8 +150,8 @@ impl CSpace {
         self.insert_inner(c.obj, rights, c.badge, Some(c.epoch))
     }
 
-    /// Копия с новым badge. Исходная capability должна быть без badge (badge 0),
-    /// новый badge — ненулевой; права только уменьшаются. Нужны права DUP.
+    /// Copy with a new badge. The source capability must have no badge (badge 0),
+    /// the new badge must be non-zero; rights can only be reduced. Requires the DUP right.
     pub fn mint(&mut self, h: Handle, rights: Rights, badge: u64) -> Result<Handle, CapError> {
         let c = self.info(h)?;
         if !c.rights.contains(Rights::DUP) || !rights.subset_of(c.rights) {
@@ -163,9 +163,9 @@ impl CSpace {
         self.insert_inner(c.obj, rights, badge, Some(c.epoch))
     }
 
-    /// Передать capability в другое пространство. Нужны права GRANT;
-    /// для копирования (`mv == false`) — ещё и DUP. При `mv` исходный слот закрывается.
-    /// Права получателя — подмножество прав источника. Badge сохраняется.
+    /// Transfer a capability into another space. Requires the GRANT right;
+    /// for copying (`mv == false`) also DUP. With `mv` the source slot is closed.
+    /// The receiver's rights are a subset of the source rights. The badge is preserved.
     pub fn transfer(&mut self, h: Handle, dst: &mut CSpace, rights: Rights, mv: bool) -> Result<Handle, CapError> {
         let c = self.info(h)?;
         if !c.rights.contains(Rights::GRANT) || !rights.subset_of(c.rights) {
@@ -176,14 +176,14 @@ impl CSpace {
         }
         let nh = dst.insert_inner(c.obj, rights, c.badge, Some(c.epoch))?;
         if mv {
-            // ссылка получателя уже взята, поэтому объект не освободится
+            // the receiver's reference has already been taken, so the object will not be freed
             let _ = self.close(h);
         }
         Ok(nh)
     }
 
-    /// Отозвать все ОСТАЛЬНЫЕ capability на объект (включая копии в других
-    /// процессах); эта capability остаётся действующей. Нужны права REVOKE.
+    /// Revoke all OTHER capabilities for the object (including copies in other
+    /// processes); this capability stays valid. Requires the REVOKE right.
     pub fn revoke(&mut self, h: Handle) -> Result<(), CapError> {
         let c = self.info(h)?;
         if !c.rights.contains(Rights::REVOKE) {
@@ -194,8 +194,8 @@ impl CSpace {
         Ok(())
     }
 
-    /// Уничтожить объект для всех держателей и закрыть этот handle.
-    /// Нужны права MANAGE.
+    /// Destroy the object for all holders and close this handle.
+    /// Requires the MANAGE right.
     pub fn destroy(&mut self, h: Handle) -> Result<(), CapError> {
         let c = self.info(h)?;
         if !c.rights.contains(Rights::MANAGE) {
@@ -206,7 +206,7 @@ impl CSpace {
         Ok(())
     }
 
-    /// Закрыть все capability (при завершении процесса).
+    /// Close all capabilities (on process exit).
     pub fn clear(&mut self) {
         for i in 0..self.slots.len() {
             if self.slots[i].used {

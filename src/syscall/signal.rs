@@ -1,21 +1,21 @@
-//! Доставка сигналов пользовательским процессам.
+//! Signal delivery to user processes.
 //!
-//! Обработчик вызывается на обычном пользовательском стеке. Перед вызовом
-//! ядро сохраняет полный `TrapFrame` в `SignalFrame` на стеке, кладёт в `x30`
-//! адрес трамплина `sigreturn`, после чего обработчик может либо завершить
-//! процесс, либо вернуться — `SYS_SIGRETURN` восстановит исходный контекст и
-//! повторит/продолжит прерванную инструкцию.
+//! The handler runs on the normal user stack. Before the call the kernel saves
+//! the full `TrapFrame` into a `SignalFrame` on the stack and puts the
+//! `sigreturn` trampoline address in `x30`; the handler can then either exit the
+//! process or return — `SYS_SIGRETURN` restores the original context and
+//! retries/resumes the interrupted instruction.
 //!
-//! `SIG_DFL` завершает процесс со статусом `128 + signum`, который затем
-//! получает родитель через `wait`.
+//! `SIG_DFL` terminates the process with status `128 + signum`, which the parent
+//! then receives via `wait`.
 use super::abi;
 use super::proc;
 use crate::arch::aarch64::exceptions::TrapFrame;
 use crate::config;
 use crate::sched;
 
-/// Фиксированный VA трамплина; ниже `USER_CODE_BASE`, поэтому не конфликтует
-/// с загруженным EL0-образом.
+/// Fixed trampoline VA; below `USER_CODE_BASE`, so it does not conflict
+/// with the loaded EL0 image.
 pub const RESTORER_VA: usize = config::USER_VA_BASE + 0x8000;
 
 /// `mov x8, #SYS_SIGRETURN (131); svc #0; brk #0`.
@@ -57,8 +57,8 @@ impl SignalFrame {
     }
 }
 
-/// Доставить сигнал. Возвращает `false`, если обработать его нельзя и нужен
-/// общий обработчик исключения. При `SIG_DFL` не возвращается.
+/// Deliver a signal. Returns `false` if it cannot be handled and the generic
+/// exception handler is needed. Does not return under `SIG_DFL`.
 pub fn deliver(frame: &mut TrapFrame, sig: u32, code: i64) -> bool {
     let Some(pid) = proc::current() else {
         return false;
@@ -69,8 +69,8 @@ pub fn deliver(frame: &mut TrapFrame, sig: u32, code: i64) -> bool {
     };
 
     if handler == 0 || handler == abi::SIG_IGN as usize {
-        // Игнорировать синхронный fault нельзя: инструкция повторится и
-        // снова упадёт. SIG_IGN для page fault эквивалентен SIG_DFL.
+        // A synchronous fault cannot be ignored: the instruction would retry and
+        // fault again. SIG_IGN for a page fault is equivalent to SIG_DFL.
         let status = 128 + sig as i64;
         let _ = proc::set_exit_status(pid, status);
         crate::sched::exit_current(status);
@@ -97,19 +97,19 @@ pub fn deliver(frame: &mut TrapFrame, sig: u32, code: i64) -> bool {
         }
     };
 
-    // Аргументы обработчика: signum, fault address, код (si_code).
+    // Handler arguments: signum, fault address, code (si_code).
     frame.sp_el0 = sp as u64;
     frame.x[0] = sig as u64;
     frame.x[1] = frame.far;
     frame.x[2] = code as u64;
     frame.x[30] = restorer as u64;
     frame.elr = handler as u64;
-    // Обработчик исполняется в EL0; SPSR уже EL0t, IRQ разрешены.
+    // The handler runs in EL0; SPSR is already EL0t, IRQs are enabled.
     frame.spsr &= !0xf;
     true
 }
 
-/// `SYS_SIGRETURN`: восстановить кадр, сохранённый `deliver`.
+/// `SYS_SIGRETURN`: restore the frame saved by `deliver`.
 pub fn sigreturn(frame: &mut TrapFrame) {
     let Some(pid) = proc::current() else {
         return;
@@ -131,7 +131,7 @@ pub fn sigreturn(frame: &mut TrapFrame) {
         )
     };
     if proc::with_sys(pid, |p| p.read_user_checked(sp, bytes)).is_err() || sf.magic != SIGFRAME_MAGIC {
-        // Испорченный кадр: завершаем процесс, а не возвращаемся в мусор.
+        // Corrupted frame: terminate the process instead of returning into garbage.
         let status = 128 + abi::SIGSEGV as i64;
         let _ = proc::set_exit_status(pid, status);
         sched::exit_current(status);
@@ -142,10 +142,10 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     frame.spsr = sf.spsr;
     frame.esr = sf.esr;
     frame.far = sf.far;
-    // Успешный возврат: x0 восстанавливается из сохранённого кадра.
+    // Successful return: x0 is restored from the saved frame.
 }
 
-/// Код сигнала для синхронного исключения (EC из ESR_EL1).
+/// Signal code for a synchronous exception (EC from ESR_EL1).
 pub fn signal_for_ec(ec: u64) -> u32 {
     match ec {
         0x3c => abi::SIGTRAP,                 // BRK
@@ -156,7 +156,7 @@ pub fn signal_for_ec(ec: u64) -> u32 {
     }
 }
 
-/// Замапить трамплин заранее (например, для тестового процесса).
+/// Map the trampoline ahead of time (e.g. for a test process).
 pub fn install_restorer(pid: u16) -> super::SysResult<usize> {
     proc::with_sys(pid, |p| p.ensure_sigrestorer())
 }

@@ -1,24 +1,24 @@
-//! Синхронный IPC поверх Endpoint (рандеву без буферизации).
+//! Synchronous IPC on top of Endpoint (unbuffered rendezvous).
 //!
-//! * `send`       — передать сообщение получателю; ждёт, пока его кто-то примет.
-//! * `recv`       — принять сообщение; ждёт отправителя.
-//! * `call`       — send + ожидание ответа (клиент блокируется до `reply`).
-//! * `reply`      — ответить на последний принятый `call` (одноразово).
-//! * `reply_recv` — ответить и сразу принять следующий запрос (цикл сервера).
+//! * `send`       — deliver a message to the receiver; waits until someone accepts it.
+//! * `recv`       — accept a message; waits for a sender.
+//! * `call`       — send + wait for a reply (the client blocks until `reply`).
+//! * `reply`      — reply to the last accepted `call` (one-shot).
+//! * `reply_recv` — reply and immediately accept the next request (server loop).
 //!
-//! Состояние IPC каждого потока лежит в таблице `ObjTable::ipc` и защищено тем
-//! же локом, что и объекты, поэтому передача сообщения + смена состояний обоих
-//! потоков атомарны. Пробуждения и изменения приоритета делаются после
-//! отпускания лока.
+//! Each thread's IPC state lives in the `ObjTable::ipc` table and is protected by the
+//! same lock as the objects, so delivering a message + changing the states of both
+//! threads is atomic. Wakes and priority changes are done after
+//! releasing the lock.
 //!
-//! Наследование приоритета: когда сервер принимает `call`, его приоритет
-//! поднимается до приоритета клиента (`sched::boost`); `reply` возвращает базовый.
+//! Priority inheritance: when the server accepts a `call`, its priority
+//! is raised to the client's priority (`sched::boost`); `reply` restores the base priority.
 //!
 #![allow(clippy::needless_pass_by_ref_mut, clippy::unnecessary_mut_passed)]
-//! Ожидание: `Wait::Poll` не ждёт партнёра (`WouldBlock`), `Wait::Ticks(n)`
-//! ограничивает ожидание рандеву. Ожидание ответа на `call` после того, как
-//! сервер принял запрос, безусловное: сервер обязан ответить, а при его
-//! завершении клиент получает `PeerDead` (см. `thread_exit`).
+//! Waiting: `Wait::Poll` does not wait for a partner (`WouldBlock`), `Wait::Ticks(n)`
+//! bounds the rendezvous wait. Waiting for a reply to a `call` after the
+//! server has accepted the request is unconditional: the server must reply, and if it
+//! exits the client gets `PeerDead` (see `thread_exit`).
 use super::cspace::{CSpace, Handle};
 use super::object::{self, Message, ObjRef, ObjTable, ObjType};
 use super::ops::Wait;
@@ -28,27 +28,27 @@ use crate::sched;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum St {
-    /// Поток не участвует в IPC.
+    /// The thread is not participating in IPC.
     Idle,
-    /// Стоит в очереди endpoint (send_q или recv_q).
+    /// Sitting in an endpoint queue (send_q or recv_q).
     Queued,
-    /// call принят сервером; ждём reply.
+    /// The call was accepted by the server; waiting for reply.
     AwaitReply,
-    /// Партнёр завершил обмен: в `msg`/`err` результат.
+    /// The partner finished the exchange: the result is in `msg`/`err`.
     Done,
 }
 
-/// IPC-состояние потока.
+/// A thread's IPC state.
 #[derive(Clone, Copy)]
 pub struct ThreadIpc {
     pub(super) st: St,
-    /// Endpoint, в очереди которого стоит поток (при `Queued`).
+    /// Endpoint in whose queue the thread sits (when `Queued`).
     pub(super) ep: ObjRef,
     pub(super) is_call: bool,
-    /// Исходящее сообщение (пока в очереди) / принятое (после `Done`).
+    /// Outgoing message (while queued) / received message (after `Done`).
     pub(super) msg: Message,
     pub(super) err: Option<CapError>,
-    /// tid + 1 клиента, которому сервер ещё должен ответить (0 — нет).
+    /// tid + 1 of the client the server still owes a reply to (0 — none).
     pub(super) reply_to1: usize,
 }
 
@@ -57,17 +57,17 @@ impl ThreadIpc {
         ThreadIpc { st: St::Idle, ep: ObjRef::NULL, is_call: false, msg: Message::ZERO, err: None, reply_to1: 0 };
 }
 
-/// Что сделать после отпускания лока.
+/// What to do after releasing the lock.
 struct Out {
     wake: Option<usize>,
-    /// (кого, чей приоритет взять)
+    /// (whom, whose priority to take)
     boost: Option<(usize, usize)>,
-    /// Обмен завершён без ожидания.
+    /// The exchange completed without waiting.
     immediate: bool,
 }
 
 fn apply(o: &Out) {
-    // сначала приоритет, потом пробуждение: разбуженный поток сразу видит его
+    // priority first, then wake: the woken thread sees it immediately
     if let Some((who, from)) = o.boost {
         sched::boost(who, sched::thread_prio(from));
     }
@@ -91,7 +91,7 @@ fn dequeue_self(t: &mut ObjTable, ep: ObjRef, tid: usize) {
     }
 }
 
-/// Выйти из очереди (таймаут/уничтожение). false — партнёр успел раньше.
+/// Leave the queue (timeout/destruction). false — the partner got there first.
 fn cancel_queued(me: usize) -> bool {
     object::with(|t| {
         if t.ipc[me].st != St::Queued {
@@ -107,7 +107,7 @@ fn cancel_queued(me: usize) -> bool {
     })
 }
 
-/// Забрать результат обмена и вернуть поток в Idle (долг ответа сохраняется).
+/// Take the exchange result and return the thread to Idle (the reply debt is preserved).
 fn collect(me: usize) -> Result<Message, CapError> {
     object::with(|t| {
         let i = &mut t.ipc[me];
@@ -123,7 +123,7 @@ fn collect(me: usize) -> Result<Message, CapError> {
     })
 }
 
-/// Дождаться `Done`. Capability перепроверяется на каждой итерации.
+/// Wait for `Done`. The capability is rechecked on every iteration.
 fn wait_done(cs: &CSpace, h: Handle, wait: Wait, me: usize) -> Result<Message, CapError> {
     let deadline = match wait {
         Wait::Ticks(n) => sched::ticks().saturating_add(n),
@@ -221,18 +221,18 @@ fn send_like(cs: &CSpace, h: Handle, words: &[u64], wait: Wait, call: bool) -> R
     wait_done(cs, h, wait, me)
 }
 
-/// Отправить сообщение; вернуться, когда его принял получатель.
+/// Send a message; return once the receiver has accepted it.
 pub fn send(cs: &CSpace, h: Handle, words: &[u64], wait: Wait) -> Result<(), CapError> {
     send_like(cs, h, words, wait, false).map(|_| ())
 }
 
-/// Запрос-ответ: отправить и дождаться `reply` сервера.
+/// Request-response: send and wait for the server's `reply`.
 pub fn call(cs: &CSpace, h: Handle, words: &[u64], wait: Wait) -> Result<Message, CapError> {
     send_like(cs, h, words, wait, true)
 }
 
-/// Принять сообщение. Если это `call`, за потоком остаётся долг `reply`.
-/// Пока долг не погашен, новый `recv` невозможен (`Busy`) — используйте `reply_recv`.
+/// Accept a message. If it is a `call`, the thread keeps a `reply` debt.
+/// While the debt is outstanding, a new `recv` is impossible (`Busy`) — use `reply_recv`.
 pub fn recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError> {
     let me = sched::current();
     let cap = cs.lookup(h, ObjType::Endpoint, Rights::RECV)?;
@@ -300,7 +300,7 @@ pub fn recv(cs: &CSpace, h: Handle, wait: Wait) -> Result<Message, CapError> {
     wait_done(cs, h, wait, me)
 }
 
-/// Ответить на последний принятый `call`.
+/// Reply to the last accepted `call`.
 pub fn reply(words: &[u64]) -> Result<(), CapError> {
     if words.len() > IPC_MSG_WORDS {
         return Err(CapError::BadArgs);
@@ -322,25 +322,25 @@ pub fn reply(words: &[u64]) -> Result<(), CapError> {
         ci.err = None;
         Ok(c)
     })?;
-    // базовый приоритет возвращаем до пробуждения клиента
+    // restore the base priority before waking the client
     sched::unboost(me);
     sched::wake(client);
     Ok(())
 }
 
-/// Есть ли у потока неотвеченный `call`.
+/// Whether the thread has an unanswered `call`.
 pub fn has_pending_reply(tid: usize) -> bool {
     tid < config::MAX_THREADS && object::with(|t| t.ipc[tid].reply_to1 != 0)
 }
 
-/// Ответить и принять следующий запрос (основной цикл сервера).
+/// Reply and accept the next request (the main server loop).
 pub fn reply_recv(cs: &CSpace, h: Handle, words: &[u64], wait: Wait) -> Result<Message, CapError> {
     reply(words)?;
     recv(cs, h, wait)
 }
 
-/// Вызывается при завершении потока: клиент, ждущий ответа, получает `PeerDead`,
-/// ожидание в очередях отменяется, состояние сбрасывается.
+/// Called when a thread exits: a client waiting for a reply gets `PeerDead`,
+/// waiting in queues is cancelled, and the state is reset.
 pub fn thread_exit(tid: usize) {
     if tid >= config::MAX_THREADS {
         return;

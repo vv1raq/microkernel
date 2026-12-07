@@ -8,10 +8,10 @@ use crate::config;
 use crate::fdt::{Fdt, Region};
 use range::{align_down, align_up, push, Range};
 
-/// Проверить карту физической памяти до построения таблиц.
-/// * адреса не переполняются и лежат ниже identity-окна ядра;
-/// * диапазоны RAM не пересекаются (их можно слить);
-/// * MMIO/reserved не попадают в пользовательское окно.
+/// Validate the physical memory map before building the tables.
+/// * addresses do not overflow and lie below the kernel identity window;
+/// * RAM ranges do not overlap (they can be merged);
+/// * MMIO/reserved does not fall into the user window.
 fn validate_map(mem: &mut [Range], reserved: &[Range]) -> Result<(), &'static str> {
     let mut total: u64 = 0;
     for r in mem.iter() {
@@ -34,7 +34,7 @@ fn validate_map(mem: &mut [Range], reserved: &[Range]) -> Result<(), &'static st
     Ok(())
 }
 
-/// Полная инициализация памяти: PMM -> таблицы ядра -> включение MMU.
+/// Full memory initialization: PMM -> kernel tables -> enabling the MMU.
 pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     let z = Range::default();
     let mut mem = [z; config::PMM_MAX_RANGES];
@@ -69,9 +69,9 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     if nm == 0 {
         return Err("no RAM described");
     }
-    // 6–8 GiB RAM на SM6375: DTB может описывать несколько регионов,
-    // пересекаться с reserved-memory и выходить за 4 GiB. Проверить это до
-    // PMM/MMU, иначе ошибка проявится паникой на таблицах страниц.
+    // 6–8 GiB of RAM on SM6375: the DTB may describe several regions,
+    // overlap with reserved-memory, and extend beyond 4 GiB. Check this before
+    // the PMM/MMU, otherwise the error shows up as a panic on the page tables.
     validate_map(&mut mem[..nm], &rsv[..nr])?;
     nm = range::merge(&mut mem[..nm], nm);
 
@@ -80,7 +80,7 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
         return Err("PMM range table overflow (too many memory/reserved regions)");
     }
 
-    // отображаемая RAM = RAM минус no-map
+    // mappable RAM = RAM minus no-map
     let mut ram = mem;
     let mut nram = nm;
     for r in &nomap[..nn] {
@@ -88,7 +88,7 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     }
     range::sort(&mut ram[..nram]);
 
-    // MMIO, нужное сразу: окно консольного UART (PL011 или GENI) из DTB.
+    // MMIO needed immediately: the console UART window (PL011 or GENI) from the DTB.
     let mut devs = [z; 1];
     let nd = if crate::console::uart::present() {
         let uart = crate::console::uart::base();

@@ -1,6 +1,6 @@
-//! Простой спинлок. Пока MMU выключена (этап 1), память — Device, а
-//! эксклюзивные операции на ней непереносимы между SoC; на QEMU это работает.
-//! С этапа 2 ядро работает с включённой MMU и Normal WB памятью.
+//! Simple spinlock. While the MMU is off (stage 1), memory is Device, and
+//! exclusive operations on it are not portable across SoCs; on QEMU this works.
+//! From stage 2 on, the kernel runs with the MMU on and Normal WB memory.
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +33,8 @@ impl<T> SpinLock<T> {
         SpinLockGuard { lock: self }
     }
 
-    /// Попытаться взять лок, не блокируясь. Нужен в обработчике таймера,
-    /// где нельзя ждать: если лок занят — пропускаем работу.
+    /// Try to acquire the lock without blocking. Needed in the timer handler,
+    /// where waiting is not allowed: if the lock is busy, skip the work.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         if self
             .locked

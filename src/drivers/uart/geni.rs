@@ -1,15 +1,15 @@
-//! Драйвер Qualcomm GENI SE UART (polled TX).
+//! Qualcomm GENI SE UART driver (polled TX).
 //!
-//! Порт минимальной части Linux `qcom_geni_serial` (earlycon) и
-//! `qcom-geni-se`: загрузчик (ABL) уже настроил UART, ядро перенастраивает
-//! упаковку FIFO, режим FIFO и параметры кадра, после чего гоняет одну
-//! TX-команду через главный секвенсор GENI.
+//! A port of the minimal part of Linux `qcom_geni_serial` (earlycon) and
+//! `qcom-geni-se`: the bootloader (ABL) has already configured the UART, and
+//! the kernel reprograms the FIFO packing, FIFO mode and frame parameters,
+//! after which it runs a single TX command through the GENI main sequencer.
 //!
-//! Прерывания не используются: все события опрашиваются из
-//! `SE_GENI_M_IRQ_STATUS`. Регистры описаны в `include/linux/soc/qcom/geni-se.h`.
+//! Interrupts are not used: all events are polled from
+//! `SE_GENI_M_IRQ_STATUS`. Registers are described in `include/linux/soc/qcom/geni-se.h`.
 use core::ptr::{read_volatile, write_volatile};
 
-// ---- регистры GENI SE ----
+// ---- GENI SE registers ----
 const GENI_FORCE_DEFAULT_REG: usize = 0x20;
 const GENI_OUTPUT_CTRL: usize = 0x24;
 const SE_GENI_CGC_CTRL: usize = 0x28;
@@ -46,7 +46,7 @@ const SE_GSI_EVENT_EN: usize = 0xe18;
 const SE_IRQ_EN: usize = 0xe1c;
 const DMA_GENERAL_CFG: usize = 0xe30;
 
-// ---- поля ----
+// ---- fields ----
 const M_CMD_DONE_EN: u32 = 1 << 0;
 const S_CMD_DONE_EN: u32 = 1 << 0;
 const M_GENI_CMD_ABORT: u32 = 1 << 1;
@@ -72,7 +72,7 @@ const DEF_FIFO_DEPTH_WORDS: u32 = 16;
 const DEF_TX_WM: u32 = 2;
 const BITS_PER_BYTE: u32 = 8;
 
-/// Верхняя граница опроса регистра (без зависимости от таймера).
+/// Upper bound for polling a register (independent of the timer).
 const SPIN_LIMIT: u32 = 2_000_000;
 
 pub struct Geni {
@@ -113,22 +113,22 @@ impl Geni {
         false
     }
 
-    /// Настройка SE по мотивам `qcom_geni_serial_earlycon_setup`.
+    /// SE setup based on `qcom_geni_serial_earlycon_setup`.
     pub fn init(&self) {
-        // безусловная отмена активной TX-команды
+        // unconditionally abort the active TX command
         if !self.wait_set(SE_GENI_M_IRQ_STATUS, M_CMD_DONE_EN) {
             self.w(SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
             self.wait_set(SE_GENI_M_IRQ_STATUS, M_CMD_ABORT_EN);
             self.w(SE_GENI_M_IRQ_CLEAR, M_CMD_ABORT_EN);
         }
-        // прервать приём
+        // abort reception
         self.w(SE_GENI_S_CMD_CTRL_REG, S_GENI_CMD_ABORT);
         self.wait_clear(SE_GENI_S_CMD_CTRL_REG, S_GENI_CMD_ABORT);
         self.w(SE_GENI_S_IRQ_CLEAR, S_CMD_DONE_EN | S_CMD_ABORT_EN);
         self.w(GENI_FORCE_DEFAULT_REG, FORCE_DEFAULT);
 
-        // упаковка FIFO: 4 x 8 бит на слово, младший байт первым
-        // (cfg0/cfg1 посчитаны для bpw = 8, pack_words = 4, msb_to_lsb = false)
+        // FIFO packing: 4 x 8 bits per word, least significant byte first
+        // (cfg0/cfg1 computed for bpw = 8, pack_words = 4, msb_to_lsb = false)
         let cfg0: u32 = 0x0004_380e;
         let cfg1: u32 = 0x000c_3e0e;
         self.w(SE_GENI_TX_PACKING_CFG0, cfg0);
@@ -137,28 +137,28 @@ impl Geni {
         self.w(SE_GENI_RX_PACKING_CFG1, cfg1);
         self.w(SE_GENI_BYTE_GRAN, 0);
 
-        // тактирование ядра SE
+        // SE core clocking
         self.w(SE_GENI_CGC_CTRL, self.r(SE_GENI_CGC_CTRL) | DEFAULT_CGC_EN);
         self.w(DMA_GENERAL_CFG, self.r(DMA_GENERAL_CFG) | DMA_CLK_CGC_ON);
         self.w(GENI_OUTPUT_CTRL, DEFAULT_IO_OUTPUT_CTRL);
         self.w(GENI_FORCE_DEFAULT_REG, FORCE_DEFAULT);
 
-        // очистка прерываний
+        // clear interrupts
         self.w(SE_GSI_EVENT_EN, 0);
         self.w(SE_GENI_M_IRQ_CLEAR, 0xffff_ffff);
         self.w(SE_GENI_S_IRQ_CLEAR, 0xffff_ffff);
         self.w(SE_IRQ_EN, 0xffff_ffff);
 
-        // режим FIFO вместо DMA
+        // FIFO mode instead of DMA
         self.w(SE_IRQ_EN, self.r(SE_IRQ_EN) | IRQ_EN_ALL);
         self.w(SE_GENI_DMA_MODE_EN, self.r(SE_GENI_DMA_MODE_EN) & !GENI_DMA_MODE_EN);
         self.w(SE_GSI_EVENT_EN, 0);
 
-        // водяные знаки приёма
+        // receive watermarks
         self.w(SE_GENI_RX_WATERMARK_REG, DEF_FIFO_DEPTH_WORDS / 2);
         self.w(SE_GENI_RX_RFR_WATERMARK_REG, DEF_FIFO_DEPTH_WORDS - 2);
 
-        // кадр UART: 8N1, без управления потоком
+        // UART frame: 8N1, no flow control
         self.w(SE_UART_TX_TRANS_CFG, UART_CTS_MASK);
         self.w(SE_UART_TX_PARITY_CFG, 0);
         self.w(SE_UART_RX_TRANS_CFG, 0);
@@ -168,7 +168,7 @@ impl Geni {
         self.w(SE_UART_TX_STOP_BIT_LEN, 0);
     }
 
-    /// Отправить байты одной TX-командой (polled).
+    /// Send bytes with a single TX command (polled).
     pub fn write_bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -193,7 +193,7 @@ impl Geni {
             }
             let rem = n % 4;
             if rem > 0 && i + n == bytes.len() {
-                // последний неполный набор выравнивается вправо
+                // the last incomplete group is right-aligned
                 let mut word = 0u32;
                 for k in 0..rem {
                     word |= (bytes[i + words * 4 + k] as u32) << (8 * k);
@@ -207,14 +207,14 @@ impl Geni {
         self.w(SE_GENI_M_IRQ_CLEAR, M_CMD_DONE_EN);
     }
 
-    /// Разрешить приём по прерыванию. GENI UART в FIFO-режиме принимает
-    /// непрерывно: достаточно запустить READ-команду и включить watermark IRQ.
+    /// Enable interrupt-driven reception. In FIFO mode the GENI UART receives
+    /// continuously: it is enough to start a READ command and enable the watermark IRQ.
     pub fn enable_rx_irq(&self) {
         self.w(SE_GENI_RX_WATERMARK_REG, 1);
         self.w(SE_GENI_RX_RFR_WATERMARK_REG, DEF_FIFO_DEPTH_WORDS - 2);
         self.w(SE_GENI_S_IRQ_CLEAR, 0xffff_ffff);
         self.w(SE_GENI_S_IRQ_EN, self.r(SE_GENI_S_IRQ_EN) | S_RX_FIFO_WATERMARK_EN);
-        // Запуск непрерывного чтения.
+        // Start continuous reading.
         self.w(SE_GENI_S_CMD0, UART_START_READ << M_OPCODE_SHFT);
     }
 
@@ -224,8 +224,8 @@ impl Geni {
         self.w(SE_GENI_S_IRQ_CLEAR, 0xffff_ffff);
     }
 
-    /// Обработчик IRQ: забрать слова из RX FIFO. Возвращает число байт.
-    /// Раскладка байт в слове: младший байт — первый (как в TX packing).
+    /// IRQ handler: drain words from the RX FIFO. Returns the number of bytes.
+    /// Byte layout within a word: least significant byte first (as in TX packing).
     pub fn handle_irq(&self) -> usize {
         let status = self.r(SE_GENI_S_IRQ_STATUS);
         if status == 0 {
@@ -241,7 +241,7 @@ impl Geni {
             }
         }
         self.w(SE_GENI_S_IRQ_CLEAR, status);
-        // При ошибке/переполнении перезапускаем READ-команду.
+        // On error/overrun, restart the READ command.
         if status & S_RX_FIFO_LAST_EN != 0 {
             self.w(SE_GENI_S_CMD0, UART_START_READ << M_OPCODE_SHFT);
         }

@@ -1,8 +1,8 @@
-//! Адресные пространства процессов: своя L0 + собственная копия L1 ядра.
-//! Слоты L1 [0, KERNEL_L1_SLOTS) общие (identity ядра), остальные — окно
-//! пользователя [USER_VA_BASE, USER_VA_END). Ядро работает под TTBR0 процесса
-//! и видит пользовательские адреса напрямую.
-//! Анонимная память выделяется по требованию (demand paging).
+//! Process address spaces: their own L0 plus a private copy of the kernel L1.
+//! L1 slots [0, KERNEL_L1_SLOTS) are shared (kernel identity), the rest are the
+//! user window [USER_VA_BASE, USER_VA_END). The kernel runs under the process's
+//! TTBR0 and sees user addresses directly.
+//! Anonymous memory is allocated on demand (demand paging).
 use super::mmu::{self, *};
 use super::pmm;
 use crate::arch::aarch64::cache;
@@ -54,7 +54,7 @@ struct Vma {
 
 const EMPTY_VMA: Vma = Vma { start: 0, end: 0, prot: 0, kind: Kind::Anon };
 
-static ASIDS: SpinLock<[u64; config::MAX_ASIDS / 64]> = SpinLock::new([1, 0, 0, 0]); // ASID 0 занят
+static ASIDS: SpinLock<[u64; config::MAX_ASIDS / 64]> = SpinLock::new([1, 0, 0, 0]); // ASID 0 is taken
 
 fn alloc_asid() -> Option<u16> {
     let mut m = ASIDS.lock();
@@ -75,7 +75,7 @@ fn free_asid(a: u16) {
 fn user_attr(prot: u32) -> u64 {
     let mut a = ATTR_IDX_NORMAL | SH_INNER | AF | NG | PXN;
     if prot & PROT_READ == 0 {
-        // PROT_NONE (или write-only без чтения): EL0 не имеет доступа.
+        // PROT_NONE (or write-only without read): EL0 has no access.
         a |= AP_RO_EL1;
     } else if prot & PROT_WRITE != 0 {
         a |= AP_RW_ALL;
@@ -100,9 +100,9 @@ fn check_range(va: usize, len: usize) -> Result<usize, AspaceError> {
 }
 
 fn check_prot(prot: u32) -> Result<(), AspaceError> {
-    // PROT_NONE (0) допустим: guard-страницы и защищённые регионы.
+    // PROT_NONE (0) is allowed: guard pages and protected regions.
     if prot & !7 != 0 || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0) {
-        return Err(AspaceError::BadProt); // W^X и для пользователя
+        return Err(AspaceError::BadProt); // W^X for user space too
     }
     Ok(())
 }
@@ -113,12 +113,12 @@ pub struct AddressSpace {
     asid: u16,
     vmas: [Vma; config::MAX_MAPPINGS_PER_PROC],
     nvma: usize,
-    /// Сколько анонимных страниц реально отображено (quota).
+    /// How many anonymous pages are actually mapped (quota).
     pages: usize,
     page_limit: usize,
-    /// Лок таблиц этого адресного пространства. Глобальный `PT_LOCK`
-    /// остаётся только для общих таблиц ядра (map_device/init), поэтому
-    /// page fault'ы разных процессов больше не сериализуются.
+    /// Table lock for this address space. The global `PT_LOCK` is
+    /// kept only for shared kernel tables (map_device/init), so
+    /// page faults of different processes are no longer serialized.
     lock: SpinLock<()>,
 }
 
@@ -140,8 +140,8 @@ impl AddressSpace {
                 return Err(AspaceError::NoMemory);
             }
         };
-        // Копия общих записей ядра должна быть стабильной: map_device может
-        // менять kernel_l1 параллельно на другом CPU.
+        // The copy of shared kernel entries must be stable: map_device may
+        // modify kernel_l1 concurrently on another CPU.
         {
             let _g = PT_LOCK.lock();
             let k1 = mmu::kernel_l1() as *const u64;
@@ -162,7 +162,7 @@ impl AddressSpace {
         })
     }
 
-    /// Установить лимит физических страниц (для квот/тестов).
+    /// Set the physical page limit (for quotas/tests).
     pub fn set_page_quota(&mut self, limit: usize) {
         self.page_limit = limit;
     }
@@ -178,12 +178,12 @@ impl AddressSpace {
         self.l0
     }
 
-    /// Значение TTBR0 для этого адресного пространства (база + ASID).
+    /// TTBR0 value for this address space (base + ASID).
     pub fn ttbr0(&self) -> u64 {
         self.l0 as u64 | ((self.asid as u64) << 48)
     }
 
-    /// Переключить TTBR0 на это адресное пространство.
+    /// Switch TTBR0 to this address space.
     pub fn activate(&self) {
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) self.ttbr0(), options(nostack)) };
     }
@@ -196,9 +196,9 @@ impl AddressSpace {
         self.vmas[..self.nvma].iter().copied().find(|v| va >= v.start && va < v.end)
     }
 
-    /// Проверить, что диапазон можно добавить в список VMA: нет пересечений
-    /// и есть свободный слот. Вызывается до маппинга страниц, чтобы ошибка
-    /// не оставляла после себя частичных изменений.
+    /// Check that a range can be added to the VMA list: no overlaps
+    /// and a free slot is available. Called before mapping pages so that an
+    /// error does not leave behind partial changes.
     fn check_can_add(&self, s: usize, e: usize) -> Result<(), AspaceError> {
         if self.overlaps(s, e) {
             return Err(AspaceError::Overlap);
@@ -209,8 +209,8 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Зафиксировать VMA без повторных проверок. Допустимо только после
-    /// успешного `check_can_add` для того же диапазона.
+    /// Record a VMA without repeated checks. Only valid after
+    /// a successful `check_can_add` for the same range.
     pub(crate) fn commit_vma(&mut self, s: usize, e: usize, prot: u32, kind: Kind) {
         debug_assert!(self.nvma < config::MAX_MAPPINGS_PER_PROC);
         self.vmas[self.nvma] = Vma { start: s, end: e, prot, kind };
@@ -223,24 +223,24 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Анонимная память: страницы появятся при первом обращении.
+    /// Anonymous memory: pages appear on first access.
     pub fn map_anon(&mut self, va: usize, len: usize, prot: u32) -> Result<(), AspaceError> {
         check_prot(prot)?;
         let end = check_range(va, len)?;
         self.add_vma(va, end, prot, Kind::Anon)
     }
 
-    /// Физическая память (shm, MMIO): отображается сразу и не освобождается при unmap.
+    /// Physical memory (shm, MMIO): mapped immediately and not freed on unmap.
     pub fn map_phys(&mut self, va: usize, pa: usize, len: usize, prot: u32, device: bool) -> Result<(), AspaceError> {
         check_prot(prot)?;
         let end = check_range(va, len)?;
         if pa & (PAGE_SIZE - 1) != 0 {
             return Err(AspaceError::BadRange);
         }
-        // VMA добавляем только после успешного маппинга: откат при ошибке
-        // тогда не трогает список VMA и не может потребовать split или
-        // лишний слот. Пересечения и ёмкость проверяем заранее — до того,
-        // как занять физические страницы и таблицы.
+        // Add the VMA only after a successful mapping: a rollback on error
+        // then does not touch the VMA list and cannot require a split or
+        // an extra slot. Overlaps and capacity are checked in advance — before
+        // occupying physical pages and tables.
         self.check_can_add(va, end)?;
         let mut attr = user_attr(prot);
         if device {
@@ -303,7 +303,7 @@ impl AddressSpace {
 
     pub fn unmap(&mut self, va: usize, len: usize) -> Result<(), AspaceError> {
         let end = check_range(va, len)?;
-        // разрезание одного VMA на два требует свободного слота — проверим заранее
+        // splitting one VMA into two requires a free slot — check in advance
         let splits = self.vmas[..self.nvma].iter().any(|v| v.start < va && v.end > end);
         if splits && self.nvma >= config::MAX_MAPPINGS_PER_PROC {
             return Err(AspaceError::TooManyMappings);
@@ -333,9 +333,9 @@ impl AddressSpace {
         let page = va & !(PAGE_SIZE - 1);
         let _g = self.lock.lock();
         if mmu::translate(self.l0, page).is_some() {
-            return Err(AspaceError::Permission); // страница уже есть — нарушение прав
+            return Err(AspaceError::Permission); // page already exists — protection violation
         }
-        let pa = pmm::alloc_page().ok_or(AspaceError::NoMemory)?; // уже обнулена
+        let pa = pmm::alloc_page().ok_or(AspaceError::NoMemory)?; // already zeroed
         if let Err(e) = mmu::map_page(self.l0, page, pa, user_attr(v.prot) | SW_OWNED) {
             pmm::free_page(pa);
             return Err(e.into());
@@ -344,8 +344,8 @@ impl AddressSpace {
         Ok(pa)
     }
 
-    /// Обработка page fault пользователя: вернуть Ok, если страница создана и
-    /// инструкцию можно повторить; Err — убить процесс.
+    /// Handle a user page fault: return Ok if the page was created and
+    /// the instruction can be retried; Err — kill the process.
     pub fn handle_fault(&mut self, far: usize, write: bool, exec: bool) -> Result<(), AspaceError> {
         let v = self.find(far).ok_or(AspaceError::NotMapped)?;
         if v.kind != Kind::Anon {
@@ -355,13 +355,13 @@ impl AddressSpace {
             return Err(AspaceError::Permission);
         }
         self.demand_map(far, v)?;
-        // После установки PTE нужно выбросить возможную закэшированную
-        // «отрицательную» трансляцию для этого VA на всех CPU.
+        // After installing the PTE, any cached "negative" translation
+        // for this VA must be discarded on all CPUs.
         mmu::tlb_flush_va(far & !(PAGE_SIZE - 1), self.asid);
         Ok(())
     }
 
-    /// Гарантировать наличие страницы (для загрузки данных ядром).
+    /// Ensure the page is present (for loading data by the kernel).
     fn ensure_page(&mut self, va: usize) -> Result<usize, AspaceError> {
         let v = self.find(va).ok_or(AspaceError::NotMapped)?;
         if let Some((pa, _)) = mmu::translate(self.l0, va) {
@@ -375,7 +375,7 @@ impl AddressSpace {
         mmu::translate(self.l0, va).map(|x| x.0).ok_or(AspaceError::NotMapped)
     }
 
-    /// Записать данные в пользовательскую память (в обход прав страницы).
+    /// Write data into user memory (bypassing page permissions).
     pub fn write_user(&mut self, va: usize, data: &[u8]) -> Result<(), AspaceError> {
         let mut off = 0;
         while off < data.len() {
@@ -400,7 +400,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Согласовать I/D-кэши после загрузки кода.
+    /// Reconcile the I/D caches after loading code.
     pub fn sync_exec(&mut self, va: usize, len: usize) {
         let mut a = va & !(PAGE_SIZE - 1);
         while a < va + len {
@@ -416,14 +416,14 @@ impl AddressSpace {
         mmu::translate(self.l0, va)
     }
 
-    /// Изменить защиту памяти в диапазоне [va, va+len).
-    /// Диапазон должен быть покрыт анонимными VMA; при необходимости VMA
-    /// разрезаются, чтобы границы изменили защиту только внутри диапазона.
+    /// Change memory protection over the range [va, va+len).
+    /// The range must be covered by anonymous VMAs; if necessary, VMAs are
+    /// split so that only the boundaries inside the range change protection.
     pub fn mprotect(&mut self, va: usize, len: usize, prot: u32) -> Result<(), AspaceError> {
         check_prot(prot)?;
         let end = check_range(va, len)?;
 
-        // Собираем пересекающиеся VMA и проверяем, что диапазон покрыт без дырок.
+        // Collect the overlapping VMAs and check that the range is covered without holes.
         let mut hits = [EMPTY_VMA; config::MAX_MAPPINGS_PER_PROC];
         let mut nhit = 0usize;
         for i in 0..self.nvma {
@@ -442,7 +442,7 @@ impl AddressSpace {
         if nhit == 0 {
             return Err(AspaceError::NotMapped);
         }
-        // Сортировка вставками по началу.
+        // Insertion sort by start.
         for i in 1..nhit {
             let key = hits[i];
             let mut j = i;
@@ -455,7 +455,7 @@ impl AddressSpace {
         let mut cursor = va;
         for h in &hits[..nhit] {
             if h.start > cursor {
-                return Err(AspaceError::NotMapped); // дырка в покрытии
+                return Err(AspaceError::NotMapped); // hole in coverage
             }
             if h.end > cursor {
                 cursor = h.end;
@@ -465,8 +465,8 @@ impl AddressSpace {
             return Err(AspaceError::NotMapped);
         }
 
-        // Перестраиваем список: части вне диапазона сохраняют прежнюю защиту,
-        // пересечение получает новую. Каждая VMA может распасться максимум на 3.
+        // Rebuild the list: parts outside the range keep their previous protection,
+        // the intersection gets the new one. Each VMA can split into at most 3.
         let mut out = [EMPTY_VMA; config::MAX_MAPPINGS_PER_PROC + 2];
         let mut n = 0usize;
         for i in 0..self.nvma {
@@ -506,7 +506,7 @@ impl AddressSpace {
             let _g = self.lock.lock();
             let mut a = va;
             while a < end {
-                // Меняем атрибуты уже отображённых страниц, сохраняя данные.
+                // Change attributes of already mapped pages while preserving data.
                 mmu::set_attr(self.l0, a, user_attr(prot) | SW_OWNED);
                 a += PAGE_SIZE;
             }
@@ -518,7 +518,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Права VMA, содержащей `va` (для проверки доступа из syscall-слоя).
+    /// Permissions of the VMA containing `va` (for access checks from the syscall layer).
     pub fn vma_prot(&self, va: usize) -> Option<u32> {
         self.find(va).map(|v| v.prot)
     }
@@ -557,8 +557,8 @@ impl AddressSpace {
         }
         pmm::free_page(self.l1);
         pmm::free_page(self.l0);
-        // Записи TLB с этим ASID могли остаться на любом CPU; перед повторным
-        // использованием ASID их нужно выбросить.
+        // TLB entries with this ASID could remain on any CPU; they must be
+        // discarded before the ASID is reused.
         mmu::tlb_flush_asid(self.asid);
         free_asid(self.asid);
         self.l0 = 0;

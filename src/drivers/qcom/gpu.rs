@@ -25,7 +25,7 @@ pub fn probe(fdt: &Fdt) -> usize {
         }
         if let Some((base, size)) = node.reg(0) {
             if let Some(mmio) = Mmio::map(base as usize, size as usize) {
-                // KGSL: первые регистры содержат версию/ID блока.
+                // KGSL: the first registers contain the block version/ID.
                 found[n] = Some(Kgsl { mmio, node: node.name, version: mmio.r32(0) });
                 n += 1;
             }

@@ -1,8 +1,8 @@
-//! Обработка синхронных исключений из EL0.
+//! Handling of synchronous exceptions from EL0.
 //!
-//! Demand paging: если адрес попадает в VMA процесса, страница создаётся и
-//! инструкция повторяется. Любая другая ошибка (нет VMA, нет прав) убивает
-//! только текущий поток/процесс — ядро продолжает работу.
+//! Demand paging: if the address falls inside a process VMA, the page is created
+//! and the instruction is retried. Any other fault (no VMA, no permission) kills
+//! only the current thread/process — the kernel keeps running.
 use super::{abi, proc, signal};
 use crate::arch::aarch64::exceptions::TrapFrame;
 
@@ -10,11 +10,11 @@ const EC_INSN_ABORT_LOWER: u64 = 0x20;
 const EC_DATA_ABORT_LOWER: u64 = 0x24;
 const EC_BRK: u64 = 0x3c;
 
-/// `true` — исключение обработано и кадр можно восстановить (eret повторит
-/// инструкцию или запустит обработчик сигнала). `false` — это не
-/// пользовательское исключение, нужен общий обработчик.
+/// `true` — the exception was handled and the frame can be restored (eret will
+/// retry the instruction or start the signal handler). `false` — this is not a
+/// user exception, the generic handler is needed.
 pub fn handle(frame: &mut TrapFrame, vector: u64) -> bool {
-    // Вектор 8 — синхронное исключение из Lower EL (AArch64).
+    // Vector 8 — synchronous exception from Lower EL (AArch64).
     if vector != 8 {
         return false;
     }
@@ -23,8 +23,8 @@ pub fn handle(frame: &mut TrapFrame, vector: u64) -> bool {
         EC_DATA_ABORT_LOWER => (((frame.esr >> 6) & 1) != 0, false),
         EC_INSN_ABORT_LOWER => (false, true),
         _ => {
-            // BRK, нелегальная инструкция, alignment fault: доставить сигнал,
-            // если процесс установил обработчик. Иначе — SIG_DFL (kill).
+            // BRK, illegal instruction, alignment fault: deliver a signal
+            // if the process installed a handler. Otherwise — SIG_DFL (kill).
             let Some(pid) = proc::current() else {
                 return false;
             };
@@ -40,7 +40,7 @@ pub fn handle(frame: &mut TrapFrame, vector: u64) -> bool {
     match proc::with(pid, |p| p.handle_user_fault(far, write, exec)) {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {
-            // Page fault не обслужен: SIGSEGV в обработчик или kill (128+11).
+            // Page fault not serviced: SIGSEGV to the handler or kill (128+11).
             crate::kprintln!(
                 "user fault: pid {} va {:#x} ec {:#x} (errno {})",
                 pid,
@@ -51,13 +51,13 @@ pub fn handle(frame: &mut TrapFrame, vector: u64) -> bool {
             signal::deliver(frame, abi::SIGSEGV, 1)
         }
         Err(e) => {
-            // Процесс уже исчез (например, гонка с выходом другого потока).
+            // The process is already gone (e.g. a race with another thread exiting).
             crate::kprintln!("user fault: pid {} va {:#x} -> exit (errno {})", pid, far, e);
             crate::sched::exit_current(139)
         }
     }
 }
 
-/// Используется тестами: код сигнала для BRK.
+/// Used by tests: signal code for BRK.
 pub const BRK: u64 = EC_BRK;
 

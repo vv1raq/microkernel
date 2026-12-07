@@ -1,20 +1,20 @@
-//! Системные вызовы, shm, futex и жизненный цикл процессов.
+//! System calls, shm, futex and process lifecycle.
 //!
-//! * `abi`    — номера вызовов, errno и соглашение о регистрах.
-//! * `proc`   — таблица процессов (CSpace + AddressSpace + отображения shm),
-//!   привязка потоков к процессу.
-//! * `lifecycle` — process_create/thread_create/wait/kill/getpid/gettid и
-//!   exit_group: родитель, зомби и код возврата процесса.
-//! * `shm`    — shared memory через capability: create/map/unmap/close.
-//! * `futex`  — ожидание/пробуждение на 32-битном слове. Ключ таблицы —
-//!   ФИЗИЧЕСКИЙ адрес слова, поэтому один и тот же shm-регион, отображённый
-//!   в разные адресные пространства (или по разным VA), синхронизируется.
+//! * `abi`    — call numbers, errno and the register convention.
+//! * `proc`   — process table (CSpace + AddressSpace + shm mappings),
+//!   thread-to-process binding.
+//! * `lifecycle` — process_create/thread_create/wait/kill/getpid/gettid and
+//!   exit_group: parent, zombie and process exit code.
+//! * `shm`    — shared memory via capabilities: create/map/unmap/close.
+//! * `futex`  — wait/wake on a 32-bit word. The table key is the
+//!   PHYSICAL address of the word, so the same shm region mapped
+//!   into different address spaces (or at different VAs) stays synchronized.
 //!
-//! Точка входа для железа — `svc_dispatch`: векторы 4 (Current EL, SPx) и
-//! 8 (Lower EL, AArch64) синхронных исключений вызывают её из `vectors.S`.
-//! Если исключение не SVC (page fault и т.п.), управление уходит в общий
-//! обработчик и ядро останавливается — обработка пользовательских fault'ов
-//! появится вместе с загрузчиком EL0-процессов.
+//! The hardware entry point is `svc_dispatch`: synchronous exception vectors 4
+//! (Current EL, SPx) and 8 (Lower EL, AArch64) call it from `vectors.S`.
+//! If the exception is not an SVC (a page fault, etc.), control goes to the generic
+//! handler and the kernel stops — user fault handling will arrive together with
+//! the EL0 process loader.
 #![allow(dead_code)]
 
 pub mod abi;
@@ -64,22 +64,22 @@ pub fn errno_from_asp(e: AspaceError) -> isize {
 }
 
 /// `mmap(addr, len, prot, flags, fd, offset) -> va` (Linux ABI subset).
-/// Поддерживает только MAP_ANONYMOUS + MAP_PRIVATE.
-/// `addr = 0` — автоматический выбор, иначе hint (или точный при MAP_FIXED).
+/// Supports only MAP_ANONYMOUS + MAP_PRIVATE.
+/// `addr = 0` — automatic selection, otherwise a hint (or exact with MAP_FIXED).
 fn mmap(addr: usize, len: usize, prot: u32, flags: u32, _fd: u32, _offset: u64) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
 
-    // Проверяем флаги: только анонимная память.
+    // Check the flags: anonymous memory only.
     let map_anon = abi::MAP_ANONYMOUS as u32;
     let map_private = abi::MAP_PRIVATE as u32;
     let map_shared = abi::MAP_SHARED as u32;
     let map_fixed = abi::MAP_FIXED as u32;
 
     if flags & map_anon == 0 {
-        return Err(abi::ENOSYS); // файловые отображения не поддерживаются
+        return Err(abi::ENOSYS); // file mappings are not supported
     }
     if flags & map_private == 0 && flags & map_shared == 0 {
-        return Err(abi::EINVAL); // нужен MAP_PRIVATE или MAP_SHARED
+        return Err(abi::EINVAL); // MAP_PRIVATE or MAP_SHARED is required
     }
 
     let fixed = flags & map_fixed != 0;
@@ -87,7 +87,7 @@ fn mmap(addr: usize, len: usize, prot: u32, flags: u32, _fd: u32, _offset: u64) 
 
     proc::with(pid, |p| -> SysResult<isize> {
         if fixed {
-            // MAP_FIXED: использовать точный адрес, удалить существующие отображения на месте.
+            // MAP_FIXED: use the exact address, remove existing mappings in place.
             if hint & (crate::config::PAGE_SIZE - 1) != 0 {
                 return Err(abi::EINVAL);
             }
@@ -136,12 +136,12 @@ fn sbrk(delta: isize) -> SysResult<isize> {
     })?
 }
 
-/// `write(fd, buf, len) -> len`; делегирует в VFS (поддерживает fd 0/1/2 и открытые файлы).
+/// `write(fd, buf, len) -> len`; delegates to VFS (supports fd 0/1/2 and open files).
 fn write(fd: usize, va: usize, len: usize) -> SysResult<isize> {
     vfs::sys_write(fd, va, len)
 }
 
-/// Диспетчеризация по номеру вызова. Возвращает значение для `x0`.
+/// Dispatch by call number. Returns the value for `x0`.
 pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
     let r: SysResult<isize> = match nr {
         abi::SYS_SHM_CREATE => shm::create(a[0] as usize).map(|h| h.0 as isize),
@@ -212,17 +212,17 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
     r.unwrap_or_else(|e| -e)
 }
 
-/// Обработчик синхронного исключения из векторов 4/8.
+/// Synchronous exception handler for vectors 4/8.
 ///
-/// Для SVC номер берётся из `x8`, аргументы — из `x0..x5`, результат
-/// записывается обратно в `x0`. Кадр восстанавливается в `vectors.S`
-/// (`restore_regs`) и выполняется `eret`.
+/// For an SVC the number is taken from `x8`, arguments — from `x0..x5`, and the
+/// result is written back to `x0`. The frame is restored in `vectors.S`
+/// (`restore_regs`) and `eret` is executed.
 #[no_mangle]
 pub extern "C" fn svc_dispatch(frame: &mut TrapFrame, vector: u64) {
     let ec = (frame.esr >> 26) & 0x3f;
     if ec != 0x15 {
-        // Не SVC: page fault пользователя можно обслужить (demand paging),
-        // всё остальное — настоящая синхронная ошибка ядра.
+        // Not an SVC: a user page fault can be serviced (demand paging),
+        // everything else is a genuine synchronous kernel fault.
         if fault::handle(frame, vector) {
             return;
         }
@@ -230,8 +230,8 @@ pub extern "C" fn svc_dispatch(frame: &mut TrapFrame, vector: u64) {
     }
     let nr = frame.x[8];
     if nr == abi::SYS_SIGRETURN {
-        // Восстанавливает регистры из пользовательского кадра, поэтому
-        // требует изменяемый TrapFrame и не идёт через общий dispatch.
+        // Restores registers from the user frame, so it requires a
+        // mutable TrapFrame and does not go through the generic dispatch.
         signal::sigreturn(frame);
         return;
     }
@@ -241,8 +241,8 @@ pub extern "C" fn svc_dispatch(frame: &mut TrapFrame, vector: u64) {
     frame.x[0] = dispatch(nr, args) as u64;
 }
 
-/// Выполнить системный вызов из потока ядра (используется самотестом).
-/// Это тот же путь через `svc`, что и у будущих EL0-процессов.
+/// Execute a system call from a kernel thread (used by the self-test).
+/// This is the same `svc` path that future EL0 processes will use.
 pub fn invoke(nr: u64, args: [u64; 6]) -> isize {
     let mut x0 = args[0];
     unsafe {

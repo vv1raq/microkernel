@@ -1,8 +1,8 @@
-// Первый EL0-образ. Позиционно-независимый: копируется загрузчиком по
-// фиксированному VA, поэтому внутри только PC-relative адреса.
+// First EL0 image. Position-independent: the loader copies it to a
+// fixed VA, so it only contains PC-relative addresses.
 //
-// Вход: x0 = mode (0 — обычный прогон, 1 — тест page fault).
-// syscalls: x8 = номер, x0..x3 = аргументы, результат в x0.
+// Input: x0 = mode (0 — normal run, 1 — page fault test).
+// syscalls: x8 = number, x0..x3 = arguments, result in x0.
 
 .section .rodata.user, "a"
 .balign 16
@@ -11,7 +11,7 @@ __user_init_start:
 
     mov     x19, x0                 // mode
 
-    // Дочерние режимы: проверка wait/kill/exit_group.
+    // Child modes: check wait/kill/exit_group.
     cmp     x19, #2
     b.eq    child_exit
     cmp     x19, #3
@@ -123,15 +123,15 @@ __user_init_start:
     cmp     w11, w12
     b.ne    fail
 
-    // ---- sbrk: сдвиг кучи на страницу вперёд ----
+    // ---- sbrk: shift the heap one page forward ----
     mov     x0, #4096
     mov     x8, #113                // SYS_SBRK
     svc     #0
-    add     x22, x20, #8192         // ожидаемый прежний brk
+    add     x22, x20, #8192         // expected previous brk
     cmp     x0, x22
     b.ne    fail
     mov     w10, #0x2468
-    str     w10, [x22]              // новая страница кучи
+    str     w10, [x22]              // new heap page
     ldr     w11, [x22]
     cmp     w11, w10
     b.ne    fail
@@ -162,7 +162,7 @@ __user_init_start:
     mov     x8, #69                 // SYS_MUNMAP
     svc     #0
 
-    // ---- guard page: переполнение стека убивает процесс ----
+    // ---- guard page: a stack overflow kills the process ----
     adrp    x0, __user_init_start
     add     x0, x0, :lo12:__user_init_start
     mov     x1, #(__user_init_end - __user_init_start)
@@ -228,7 +228,7 @@ __user_init_start:
     cmp     x0, #0
     b.ne    fail
 
-    // delta_ns = (sec2-sec1)*1e9 + (nsec2-nsec1) с заимствованием
+    // delta_ns = (sec2-sec1)*1e9 + (nsec2-nsec1) with borrow
     ldr     x9, [x24]               // sec1
     ldr     x10, [x24, #8]          // nsec1
     ldr     x11, [x25]              // sec2
@@ -321,7 +321,7 @@ ts_pos:
     cmp     x9, x10
     b.ne    fail
 
-    // пустой порт + Poll -> EAGAIN
+    // empty port + Poll -> EAGAIN
     mov     x0, x20
     mov     x1, #0
     mov     x2, x25
@@ -354,7 +354,7 @@ ts_pos:
     cmp     x0, #0x5
     b.ne    fail
 
-    // повторно без сигнала -> EAGAIN
+    // again without a signal -> EAGAIN
     mov     x0, x21
     mov     x1, #0xff
     mov     x2, #0
@@ -363,7 +363,7 @@ ts_pos:
     cmn     x0, #11
     b.ne    fail
 
-    // сигнал 0x100, ожидание маски 0x1 -> EAGAIN, затем 0x100 -> 0x100
+    // signal 0x100, wait for mask 0x1 -> EAGAIN, then 0x100 -> 0x100
     mov     x0, x21
     mov     x1, #0x100
     mov     x8, #121
@@ -425,7 +425,7 @@ ts_pos:
     cmp     x0, #0
     b.lt    fail
     mov     x21, x0                 // MMIO VA
-    ldr     x9, [x21, #0x18]        // PL011 FR — чтение не должно падать
+    ldr     x9, [x21, #0x18]        // PL011 FR — the read must not fault
 
     mov     x0, x20
     mov     x1, x26
@@ -448,7 +448,7 @@ ts_pos:
     cmp     x0, #0
     b.ne    fail
 
-    // device_create на RAM запрещён -> EPERM
+    // device_create on RAM is forbidden -> EPERM
     mov     x0, #0x4000
     lsl     x0, x0, #16             // 0x4000_0000 (RAM)
     mov     x1, #0x1000
@@ -501,11 +501,11 @@ ts_pos:
 
     mov     x0, x22
     mov     x1, #0                  // FUTEX_WAIT
-    mov     x2, #0xdead             // заведомо не совпадает со словом
+    mov     x2, #0xdead             // deliberately differs from the word
     mov     x3, #0
     mov     x8, #98
     svc     #0
-    cmn     x0, #11                 // ожидаем -EAGAIN
+    cmn     x0, #11                 // expect -EAGAIN
     b.ne    fail
 
     mov     x0, #1
@@ -522,7 +522,7 @@ ts_pos:
     mov     x8, #67                 // SYS_SHM_CLOSE
     svc     #0
 
-    // ---- capability / IPC (этап 7) ----
+    // ---- capability / IPC (stage 7) ----
     mov     x0, #0x3ff              // Rights::ALL
     mov     x8, #72                 // SYS_ENDPOINT_CREATE
     svc     #0
@@ -551,7 +551,7 @@ ts_pos:
     mov     x1, #0                  // wait = Poll
     mov     x2, #0
     mov     x3, #0
-    mov     x8, #75                 // SYS_RECV: отправителя нет → -EAGAIN
+    mov     x8, #75                 // SYS_RECV: no sender -> -EAGAIN
     svc     #0
     cmn     x0, #11
     b.ne    fail
@@ -562,7 +562,7 @@ ts_pos:
     cmp     x0, #0
     b.ne    fail
 
-    mov     x0, x24                 // отозванный handle → -EACCES
+    mov     x0, x24                 // revoked handle -> -EACCES
     mov     x1, #0
     mov     x2, #0
     mov     x3, #0
@@ -628,7 +628,7 @@ ts_pos:
     cmp     x10, #42
     b.ne    fail
 
-    // ---- kill процесса без потоков + wait ----
+    // ---- kill a process without threads + wait ----
     adrp    x0, __user_init_start
     add     x0, x0, :lo12:__user_init_start
     mov     x1, #(__user_init_end - __user_init_start)
@@ -655,7 +655,7 @@ ts_pos:
     cmp     x10, #7
     b.ne    fail
 
-    // ---- kill работающего процесса (плотный цикл в EL0) ----
+    // ---- kill a running process (tight loop in EL0) ----
     adrp    x0, __user_init_start
     add     x0, x0, :lo12:__user_init_start
     mov     x1, #(__user_init_end - __user_init_start)
@@ -672,7 +672,7 @@ ts_pos:
     svc     #0
     cmp     x0, #0
     b.lt    fail
-    // дать ребёнку поработать
+    // let the child run for a while
     mov     x9, #8
 1:  mov     x8, #71                 // SYS_YIELD
     svc     #0
@@ -696,7 +696,7 @@ ts_pos:
     cmp     x10, #9
     b.ne    fail
 
-    // ---- exit_group завершает все потоки процесса ----
+    // ---- exit_group terminates all threads of the process ----
     adrp    x0, __user_init_start
     add     x0, x0, :lo12:__user_init_start
     mov     x1, #(__user_init_end - __user_init_start)
@@ -707,7 +707,7 @@ ts_pos:
     mov     x27, x0
     mov     x0, x27
     mov     x1, #0
-    mov     x2, #5                  // arg: child создаёт 2-й поток и exit_group(44)
+    mov     x2, #5                  // arg: child creates a 2nd thread and exit_group(44)
     mov     x3, #0
     mov     x8, #83
     svc     #0
@@ -725,7 +725,7 @@ ts_pos:
     cmp     x10, #44
     b.ne    fail
 
-    // ---- exit_group в дочернем процессе ----
+    // ---- exit_group in the child process ----
     adrp    x0, __user_init_start
     add     x0, x0, :lo12:__user_init_start
     mov     x1, #(__user_init_end - __user_init_start)
@@ -912,13 +912,13 @@ fstat_ok:
     svc     #0
     b       fail
 
-// ---- init/shell: чтение строки, базовые утилиты ----
-// Стек: [sp, sp+512) — строка, [sp+512, sp+1024) — timespec, [sp+1024..) — вывод.
+// ---- init/shell: line input, basic utilities ----
+// Stack: [sp, sp+512) — line, [sp+512, sp+1024) — timespec, [sp+1024..) — output.
 shell:
     sub     sp, sp, #2048
-    add     x23, sp, #1024          // scratch для вывода
+    add     x23, sp, #1024          // scratch for output
 
-    // Дать self-tests завершиться, чтобы приглашение не смешивалось с логом.
+    // Let the self-tests finish so the prompt isn't mixed with the log.
     mov     x9, #2
     str     x9, [sp, #512]          // tv_sec
     str     xzr, [sp, #520]         // tv_nsec
@@ -984,7 +984,7 @@ shell_line:
     bl      cmd_dispatch
     b       shell_prompt
 
-// x0 = char, echo через scratch.
+// x0 = char, echo via scratch.
 echo_char:
     strb    w0, [x23]
     mov     x1, x23
@@ -998,7 +998,7 @@ puts1:
     svc     #0
     ret
 
-// x1 = строка -> напечатать + \n
+// x1 = string -> print + \n
 puts_nl:
     mov     x0, #1
     mov     x8, #70
@@ -1008,7 +1008,7 @@ puts_nl:
     mov     x2, #(msg_nl_end - msg_nl)
     b       puts1
 
-// x0 = C-строка -> длина в x0
+// x0 = C string -> length in x0
 strlen:
     mov     x9, #0
 1:  ldrb    w10, [x0, x9]
@@ -1020,7 +1020,7 @@ strlen:
 
 // x0 = line
 cmd_dispatch:
-    mov     x28, x30                // helpers используют bl -> сохранить LR
+    mov     x28, x30                // helpers use bl -> save LR
     ldrb    w9, [x0]
     cbz     w9, cmd_ret
     // "help"
@@ -1113,7 +1113,7 @@ cmd_try_write:
     ldrb    w9, [x0, #5]
     cmp     w9, #32
     b.ne    cmd_try_echo
-    add     x21, x0, #6             // имя
+    add     x21, x0, #6             // name
     mov     x22, x21
 1:  ldrb    w9, [x22]
     cbz     w9, cmd_err_args
@@ -1121,8 +1121,8 @@ cmd_try_write:
     b.eq    2f
     add     x22, x22, #1
     b       1b
-2:  strb    wzr, [x22]             // завершить имя
-    add     x23, x22, #1            // текст
+2:  strb    wzr, [x22]             // terminate the name
+    add     x23, x22, #1            // text
     mov     x0, x21
     mov     x1, #0x241              // O_WRONLY|O_CREAT|O_TRUNC
     mov     x2, #0
@@ -1202,9 +1202,9 @@ cmd_ret:
     mov     x30, x28
     ret
 
-// ---- доставка SIGSEGV в пользовательский обработчик ----
-// Обработчик печатает сообщение и завершает процесс со статусом 42;
-// родитель/kernel selftest видит код через wait/join.
+// ---- deliver SIGSEGV to a user handler ----
+// The handler prints a message and terminates the process with status 42;
+// the parent/kernel selftest sees the code via wait/join.
 signal_test:
     mov     x0, #11                 // SIGSEGV
     adrp    x1, sig_handler
@@ -1214,10 +1214,10 @@ signal_test:
     svc     #0
     cmp     x0, #0
     b.lt    fail
-    // Обращение к заведомо неотображённому адресу.
+    // Access to a deliberately unmapped address.
     mov     x9, #0
     ldr     w10, [x9]
-    // Сюда вернуться не должны.
+    // We must not return here.
     b       fail
 
 sig_handler:
@@ -1233,8 +1233,8 @@ sig_handler:
 1:  b       1b
 
 fault_test:
-    // USER_STACK_TOP = USER_VA_BASE (64 GiB) + 4 GiB, VMA нет:
-    // ядро должно убить процесс.
+    // USER_STACK_TOP = USER_VA_BASE (64 GiB) + 4 GiB, no VMA:
+    // the kernel must kill the process.
     mov     x9, #0x11
     lsl     x9, x9, #32
     ldr     x10, [x9]
@@ -1260,7 +1260,7 @@ child_group_two:
     mov     x9, x0
     mov     x0, x9
     mov     x1, #0
-    mov     x2, #6                  // второй поток — плотный цикл
+    mov     x2, #6                  // second thread — tight loop
     mov     x3, #0
     mov     x8, #83                 // SYS_THREAD_CREATE
     svc     #0
@@ -1275,13 +1275,13 @@ child_spin:
     b       child_spin
 
 child_guard:
-    // Guard-страница лежит на одну страницу ниже основания стека.
-    // sp близок к вершине стека; выравниваем вниз до размера стека (64 KiB).
+    // The guard page lies one page below the base of the stack.
+    // sp is near the top of the stack; round it down to the stack size (64 KiB).
     mov     x9, sp
     mov     x10, #0xffff
-    bic     x9, x9, x10             // выровнять вниз до 64 KiB
-    sub     x9, x9, #4096           // guard-страница
-    ldr     x10, [x9]               // должно вызвать SIGSEGV
+    bic     x9, x9, x10             // round down to 64 KiB
+    sub     x9, x9, #4096           // guard page
+    ldr     x10, [x9]               // must trigger SIGSEGV
     b       fail
 
 fail:

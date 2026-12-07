@@ -1,14 +1,14 @@
-//! Время: `clock_gettime` и `nanosleep`.
+//! Time: `clock_gettime` and `nanosleep`.
 //!
-//! Источник времени — ARM Generic Timer (CNTPCT). Частота (CNTFRQ) задаёт
-//! перевод счётчика в наносекунды. `clock_gettime(CLOCK_MONOTONIC)` отдаёт
-//! время с момента старта ядра; `nanosleep` блокирует поток до истечения
-//! срока с точностью тика планировщика.
+//! The time source is the ARM Generic Timer (CNTPCT). The frequency (CNTFRQ)
+//! defines the counter-to-nanoseconds conversion. `clock_gettime(CLOCK_MONOTONIC)`
+//! returns time since kernel start; `nanosleep` blocks the thread until the
+//! deadline with scheduler-tick accuracy.
 use super::{abi, proc, SysResult};
 use crate::drivers::timer;
 use crate::sched;
 
-/// `struct timespec` — как в Linux/AArch64: `{ i64 tv_sec; i64 tv_nsec; }`.
+/// `struct timespec` — as in Linux/AArch64: `{ i64 tv_sec; i64 tv_nsec; }`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Timespec {
@@ -30,7 +30,7 @@ fn read_timespec(pid: u16, va: usize) -> SysResult<Timespec> {
     }
     let mut buf = [0u8; TS_SIZE];
     proc::with_sys(pid, |p| p.read_user_checked(va, &mut buf))?;
-    // Разбираем без `transmute` (структура — просто два i64).
+    // Parse without `transmute` (the struct is just two i64s).
     let sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap());
     let nsec = i64::from_ne_bytes(buf[8..16].try_into().unwrap());
     Ok(Timespec { sec, nsec })
@@ -48,9 +48,9 @@ fn write_timespec(pid: u16, va: usize, ts: Timespec) -> SysResult<()> {
 
 /// `clock_gettime(clockid, ts_va) -> 0`.
 ///
-/// Поддерживаются CLOCK_REALTIME (0), CLOCK_MONOTONIC (1),
-/// CLOCK_MONOTONIC_RAW (4) и CLOCK_BOOTTIME (7). Все они отдают время
-/// с момента старта (RTC в системе нет).
+/// Supports CLOCK_REALTIME (0), CLOCK_MONOTONIC (1),
+/// CLOCK_MONOTONIC_RAW (4) and CLOCK_BOOTTIME (7). All of them report time
+/// since boot (the system has no RTC).
 pub fn clock_gettime(clockid: u64, ts_va: usize) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     match clockid {
@@ -67,10 +67,10 @@ pub fn clock_gettime(clockid: u64, ts_va: usize) -> SysResult<isize> {
 
 /// `nanosleep(req_va, rem_va) -> 0`.
 ///
-/// Блокирует текущий поток на `tv_sec * 1e9 + tv_nsec` наносекунд.
-/// Сон реализован через тики планировщика, поэтому фактическое время
-/// округляется вверх до тика. `rem_va` (если не 0) получает остаток —
-/// всегда ноль, так как сон не прерывается сигналом.
+/// Blocks the current thread for `tv_sec * 1e9 + tv_nsec` nanoseconds.
+/// Sleep is implemented via scheduler ticks, so the actual time
+/// is rounded up to a tick. `rem_va` (if non-zero) receives the remainder —
+/// always zero, since sleep is not interrupted by a signal.
 pub fn nanosleep(req_va: usize, rem_va: usize) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     let req = read_timespec(pid, req_va)?;
@@ -85,20 +85,20 @@ pub fn nanosleep(req_va: usize, rem_va: usize) -> SysResult<isize> {
         sched::sleep_ticks(ticks.max(1));
     }
 
-    // Сон не прерывается: остаток всегда ноль.
+    // Sleep is not interrupted: the remainder is always zero.
     write_timespec(pid, rem_va, Timespec::default())?;
     Ok(0)
 }
 
-/// Для самотеста: текущее монотонное время в наносекундах.
+/// For the self-test: current monotonic time in nanoseconds.
 pub fn mono_ns() -> u128 {
     timer::uptime_ns()
 }
 
-/// Для самотеста: период тика в наносекундах.
+/// For the self-test: tick period in nanoseconds.
 pub fn tick_ns() -> u64 {
     timer::tick_ns()
 }
 
-// Защита от случайного изменения ABI: timespec должен занимать 16 байт.
+// Guard against accidental ABI changes: timespec must be 16 bytes.
 const _: () = assert!(TS_SIZE == 16);

@@ -1,9 +1,9 @@
-//! Платформенная инфраструктура Qualcomm: clock/reset/regulator/pinctrl/mailbox.
+//! Qualcomm platform infrastructure: clock/reset/regulator/pinctrl/mailbox.
 //!
-//! Это не полный Linux-подобный framework, а минимальные реестры, достаточные
-//! для bring-up: драйверы находят контроллеры по FDT, мапят MMIO и получают
-//! базовые операции (gate/reset/enable). Дальше эти операции используют UFS,
-//! GENI, USB, MDSS и т.д.
+//! This is not a full Linux-like framework, but minimal registries sufficient
+//! for bring-up: drivers find controllers via FDT, map MMIO and get
+//! basic operations (gate/reset/enable). UFS, GENI, USB, MDSS, etc. then use
+//! these operations.
 
 pub mod audio;
 pub mod camera;
@@ -35,7 +35,7 @@ pub mod wifi;
 
 use crate::fdt::Fdt;
 
-/// Пройти все платформенные блоки. Возвращает число найденных контроллеров.
+/// Walk all platform blocks. Returns the number of controllers found.
 pub fn init(fdt: Option<&Fdt>) -> usize {
     let Some(fdt) = fdt else {
         return 0;

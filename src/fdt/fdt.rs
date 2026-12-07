@@ -1,4 +1,4 @@
-//! Минимальный парсер Flattened Device Tree (без аллокаций).
+//! Minimal Flattened Device Tree parser (no allocations).
 #![allow(dead_code)]
 use crate::config;
 use core::slice;
@@ -54,7 +54,7 @@ fn cstr(d: &'static [u8], off: usize) -> Option<&'static str> {
     core::str::from_utf8(&s[..n]).ok()
 }
 
-/// Склеить 1–2 32-битные ячейки (big-endian) в u64.
+/// Concatenate 1–2 32-bit big-endian cells into a u64.
 pub fn cells_to_u64(b: &[u8]) -> u64 {
     let mut acc = 0u64;
     for c in b.chunks_exact(4) {
@@ -105,7 +105,7 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// idx-я запись `reg` (адрес, размер); ячейки берутся из родителя.
+    /// idx-th `reg` entry (address, size); cells are taken from the parent.
     pub fn reg(&self, idx: usize) -> Option<(u64, u64)> {
         let d = self.prop("reg")?;
         let ac = self.addr_cells as usize * 4;
@@ -121,7 +121,7 @@ impl<'a> Node<'a> {
 
 impl Fdt {
     /// # Safety
-    /// `addr` должен указывать на валидный DTB, доступный на чтение и живущий всё время работы ядра.
+    /// `addr` must point to a valid DTB that is readable and lives for the entire kernel lifetime.
     pub unsafe fn from_ptr(addr: usize) -> Result<Self, FdtError> {
         if addr == 0 {
             return Err(FdtError::Null);
@@ -176,7 +176,7 @@ impl Fdt {
         cstr(s, off)
     }
 
-    /// Обход всех узлов; `f` возвращает false, чтобы остановить обход.
+    /// Walk all nodes; `f` returns false to stop the walk.
     pub fn walk<F: FnMut(&Node) -> bool>(&self, mut f: F) {
         let _ = self.walk_inner(&mut f);
     }
@@ -230,7 +230,7 @@ impl Fdt {
         }
     }
 
-    /// Регионы RAM (узлы device_type = "memory").
+    /// RAM regions (nodes with device_type = "memory").
     pub fn memory(&self, out: &mut [Region]) -> usize {
         let mut n = 0;
         self.walk(|node| {
@@ -250,8 +250,8 @@ impl Fdt {
         n
     }
 
-    /// /memreserve/ и статические дочерние узлы /reserved-memory с `reg`.
-    /// Динамические (только `size`) не поддерживаются.
+    /// /memreserve/ and static child nodes of /reserved-memory with `reg`.
+    /// Dynamic ones (only `size`) are not supported.
     pub fn reserved(&self, out: &mut [Region]) -> usize {
         let mut n = 0;
         let mut off = self.off_rsvmap;
@@ -296,14 +296,14 @@ impl Fdt {
         core::str::from_utf8(b).ok().map(|s| s.trim_end_matches('\0'))
     }
 
-    /// (начало, конец) initramfs из /chosen.
+    /// (start, end) of the initramfs from /chosen.
     pub fn initrd(&self) -> Option<(u64, u64)> {
         let s = cells_to_u64(self.chosen_prop("linux,initrd-start")?);
         let e = cells_to_u64(self.chosen_prop("linux,initrd-end")?);
         Some((s, e))
     }
 
-    /// Первое устройство с заданным compatible: (base, size) из reg[0].
+    /// First device with the given compatible: (base, size) from reg[0].
     pub fn find_compatible(&self, compat: &str) -> Option<(u64, u64)> {
         let mut r = None;
         self.walk(|n| {
@@ -325,7 +325,7 @@ impl<'a> Node<'a> {
 }
 
 impl Fdt {
-    /// MPIDR-подобные значения `reg` узлов /cpus/cpu@N в порядке DTB.
+    /// MPIDR-like `reg` values of the /cpus/cpu@N nodes in DTB order.
     pub fn cpus(&self, out: &mut [u64]) -> usize {
         let mut n = 0;
         self.walk(|node| {
@@ -345,7 +345,7 @@ impl Fdt {
         n
     }
 
-    /// "hvc" / "smc" из узла PSCI.
+    /// "hvc" / "smc" from the PSCI node.
     pub fn psci_method(&self) -> Option<&'static str> {
         let mut r = None;
         self.walk(|n| {
@@ -358,13 +358,13 @@ impl Fdt {
         r
     }
 
-    /// INTID физического таймера EL1 (non-secure) из узла armv8-timer.
+    /// INTID of the EL1 physical timer (non-secure) from the armv8-timer node.
     pub fn timer_irq(&self) -> Option<u32> {
         let mut r = None;
         self.walk(|n| {
             if n.has_compatible("arm,armv8-timer") {
                 if let Some(p) = n.prop("interrupts") {
-                    // 4 тройки (type, num, flags); вторая — NS physical timer
+                    // 4 triples (type, num, flags); the second is the NS physical timer
                     if let (Some(t), Some(num)) = (be32(p, 12), be32(p, 16)) {
                         r = Some(if t == 1 { 16 + num } else { 32 + num });
                     }
@@ -376,15 +376,15 @@ impl Fdt {
         r
     }
 
-    /// Первый INTID из сырого свойства `interrupts` GIC-формата.
+    /// First INTID from a raw `interrupts` property in GIC format.
     pub fn interrupts_first(p: &[u8]) -> Option<u32> {
         let t = be32(p, 0)?;
         let num = be32(p, 4)?;
         Some(if t == 1 { 16 + num } else { 32 + num })
     }
 
-    /// Первый INTID из `interrupts` узла с заданным compatible.
-    /// Формат GIC: `<type number flags>`, type 0 = SPI (INTID 32+n),
+    /// First INTID from the `interrupts` of the node with the given compatible.
+    /// GIC format: `<type number flags>`, type 0 = SPI (INTID 32+n),
     /// type 1 = PPI (INTID 16+n).
     pub fn interrupt_for_compatible(&self, compat: &str) -> Option<u32> {
         let mut r = None;

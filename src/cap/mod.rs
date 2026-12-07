@@ -1,24 +1,24 @@
-//! Capabilities и объекты ядра (этап 4).
+//! Kernel capabilities and objects (stage 4).
 //!
-//! * `object`  — глобальная таблица объектов ядра: типы, счётчики ссылок,
-//!   поколения (generation) и эпохи отзыва (epoch), пулы состояния
+//! * `object`  — global kernel object table: types, reference counts,
+//!   generations and revocation epochs, and the state pools for
 //!   Endpoint / Port / Shm.
-//! * `cspace`  — таблица capability процесса: слот = (объект, права, badge).
-//!   Handle содержит индекс и поколение слота, поэтому закрытый handle
-//!   никогда не совпадёт с повторно использованным слотом.
-//! * `ipc`     — синхронный IPC (send/recv/call/reply) поверх Endpoint
-//!   с наследованием приоритета.
-//! * `ops`     — операции над объектами через capability: создание,
-//!   очередь сообщений порта, отображение shared memory, очереди ожидания.
+//! * `cspace`  — the process capability table: slot = (object, rights, badge).
+//!   A handle contains the slot index and generation, so a closed handle
+//!   never matches a reused slot.
+//! * `ipc`     — synchronous IPC (send/recv/call/reply) on top of Endpoint
+//!   with priority inheritance.
+//! * `ops`     — object operations through capabilities: creation,
+//!   port message queue, shared memory mapping, wait queues.
 //!
-//! Модель безопасности:
-//! * доступ к объекту возможен только через capability с нужными правами;
-//! * права можно только уменьшать (dup/mint/transfer);
-//! * `revoke` делает недействительными все ДРУГИЕ capability на объект
-//!   (поднимается эпоха объекта, у вызывающего слот обновляется);
-//! * `destroy` уничтожает объект для всех держателей (поколение слота
-//!   объекта растёт, старые capability дают `Stale`);
-//! * последний `close` освобождает объект автоматически.
+//! Security model:
+//! * an object can only be accessed through a capability with the required rights;
+//! * rights can only be reduced (dup/mint/transfer);
+//! * `revoke` invalidates all OTHER capabilities for the object
+//!   (the object's epoch is bumped, the caller's slot is updated);
+//! * `destroy` destroys the object for all holders (the object's slot
+//!   generation grows, old capabilities yield `Stale`);
+//! * the last `close` frees the object automatically.
 #![allow(dead_code)]
 
 pub mod cspace;
@@ -35,29 +35,29 @@ use crate::mm::aspace::AspaceError;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CapError {
-    /// Handle вне диапазона, закрыт или от другого поколения слота.
+    /// Handle out of range, closed, or from another slot generation.
     InvalidHandle,
-    /// Объект уничтожен (destroy) — capability «протухла».
+    /// The object was destroyed (destroy) — the capability is "stale".
     Stale,
-    /// Capability отозвана (revoke) владельцем объекта.
+    /// The capability was revoked (revoke) by the object's owner.
     Revoked,
-    /// Объект не того типа.
+    /// The object is of the wrong type.
     WrongType,
-    /// Не хватает прав (или попытка расширить права).
+    /// Not enough rights (or an attempt to expand rights).
     NoRights,
-    /// Таблица capability процесса заполнена.
+    /// The process capability table is full.
     TableFull,
-    /// Исчерпана глобальная таблица объектов или пул нужного типа.
+    /// The global object table or the pool of the required type is exhausted.
     NoObjects,
     NoMemory,
-    /// Объект занят (например, shm отображён в адресное пространство).
+    /// The object is busy (for example, shm is mapped into an address space).
     Busy,
     QueueFull,
     QueueEmpty,
     Timeout,
-    /// Партнёра для немедленного обмена нет, а ждать нельзя (`Wait::Poll`).
+    /// There is no partner for an immediate exchange, and waiting is not allowed (`Wait::Poll`).
     WouldBlock,
-    /// Поток-сервер завершился, не ответив на call.
+    /// The server thread exited without replying to a call.
     PeerDead,
     BadArgs,
     Aspace(AspaceError),

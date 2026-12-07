@@ -1,4 +1,4 @@
-//! Самотесты памяти (запускаются после включения MMU).
+//! Memory self-tests (run after the MMU is enabled).
 use super::aspace::*;
 use super::{mmu, pmm};
 use crate::config::{self, PAGE_SIZE};
@@ -48,7 +48,7 @@ pub fn run() -> bool {
     let (_, free2) = pmm::stats();
     check!(ok, free2 == free1, "pmm: double-free did not corrupt free list");
 
-    // --- >4 GiB: адресация и слияние диапазонов из DTB ---
+    // --- >4 GiB: addressing and merging ranges from the DTB ---
     check!(
         ok,
         config::USER_VA_BASE > 4 * 1024 * 1024 * 1024usize
@@ -67,7 +67,7 @@ pub fn run() -> bool {
         "merge 6 GiB memory ranges"
     );
 
-    // --- MMU: права ядра ---
+    // --- MMU: kernel permissions ---
     let l0 = mmu::kernel_l0();
     let img = mmu::kernel_image();
     let text = mmu::translate(l0, img.start + 0x1000).map(|x| x.1).unwrap_or(0);
@@ -77,7 +77,7 @@ pub fn run() -> bool {
     let uart = mmu::translate(l0, crate::console::uart::base()).map(|x| x.1).unwrap_or(0);
     check!(ok, uart != 0 && uart & (7 << 2) == mmu::ATTR_IDX_DEVICE, "UART mapped as device");
 
-    // --- Адресные пространства ---
+    // --- Address spaces ---
     let base = config::USER_VA_BASE;
     match AddressSpace::new() {
         Err(_) => check!(ok, false, "aspace create"),
@@ -91,14 +91,14 @@ pub fn run() -> bool {
             check!(ok, a.translate(base + PAGE_SIZE).is_some(), "page present after fault");
             check!(ok, a.handle_fault(base + 8 * PAGE_SIZE, false, false).is_err(), "fault outside VMA rejected");
             check!(ok, a.handle_fault(base, false, true).is_err(), "exec fault on RW VMA rejected");
-            // mprotect: отдельная одно-страничная VMA, чтобы покрытие было полным.
+            // mprotect: a separate single-page VMA so that coverage is complete.
             let mp = base + 0x20_0000;
             check!(ok, a.map_anon(mp, PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "map_anon for mprotect");
             check!(ok, a.mprotect(mp, PAGE_SIZE, PROT_NONE).is_ok(), "mprotect to PROT_NONE");
             check!(ok, a.handle_fault(mp, false, false).is_err(), "PROT_NONE fault rejected");
             check!(ok, a.mprotect(mp, PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "mprotect back to RW");
             check!(ok, a.handle_fault(mp, true, false).is_ok(), "writable after mprotect");
-            // Частичный mprotect разрезает VMA и не трогает соседнюю страницу.
+            // A partial mprotect splits the VMA and leaves the neighbouring page untouched.
             check!(ok, a.mprotect(base, PAGE_SIZE, PROT_READ).is_ok(), "mprotect partial range splits VMA");
             check!(ok, a.vma_prot(base) == Some(PROT_READ), "partial mprotect updates first page");
             check!(ok, a.vma_prot(base + PAGE_SIZE) == Some(PROT_READ | PROT_WRITE), "neighbouring VMA unchanged");
@@ -110,7 +110,7 @@ pub fn run() -> bool {
             drop(a);
         }
     }
-    // --- квота страниц на процесс ---
+    // --- per-process page quota ---
     if let Ok(mut q) = AddressSpace::new() {
         q.set_page_quota(1);
         let qbase = config::USER_VA_BASE + 0x30_0000;
