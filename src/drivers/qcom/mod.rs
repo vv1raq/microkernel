@@ -6,6 +6,7 @@
 //! GENI, USB, MDSS и т.д.
 
 pub mod clock;
+pub mod display;
 pub mod dma;
 pub mod geni_bus;
 pub mod iommu;
@@ -18,6 +19,7 @@ pub mod remoteproc;
 pub mod reset;
 pub mod spmi;
 pub mod touch;
+pub mod usb;
 
 use crate::fdt::Fdt;
 
@@ -40,5 +42,7 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += spmi::probe(fdt);
     n += geni_bus::probe(fdt);
     n += touch::probe(fdt);
+    n += display::probe(fdt);
+    n += usb::probe(fdt);
     n
 }
