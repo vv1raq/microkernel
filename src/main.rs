@@ -7,6 +7,7 @@ mod config;
 mod console;
 mod drivers;
 mod fdt;
+mod fs;
 mod mm;
 mod panic;
 mod sched;
@@ -53,6 +54,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         drivers::block::selftest();
     }
     drivers::ufs::init();
+    fs::init();
+    fs::selftest();
 
     // Watchdog APPS на реальном SM6375 перезагружает устройство, если его не
     // отключить/не кормить. На QEMU virt узла нет — вызов безопасен.

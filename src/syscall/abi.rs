@@ -197,6 +197,7 @@ pub const EBUSY: isize = 16;
 pub const EEXIST: isize = 17;
 pub const EINVAL: isize = 22;
 pub const EMFILE: isize = 24;
+pub const ENOSPC: isize = 28;
 pub const ENOSYS: isize = 38;
 pub const ETIMEDOUT: isize = 110;
 pub const ENOENT: isize = 2;

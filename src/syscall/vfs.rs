@@ -78,7 +78,7 @@ impl Stat {
         }
     }
 
-    fn new_reg(ino: u64, size: i64, mode: u32) -> Self {
+    pub(crate) fn new_reg(ino: u64, size: i64, mode: u32) -> Self {
         Self {
             st_dev: 1,
             st_ino: ino,
@@ -348,14 +348,26 @@ fn parse_open_flags(flags: u32) -> SysResult<OpenFlags> {
     Ok(base)
 }
 
-/// Открыть файл по пути. Поддерживаются: /dev/console, /dev/null, /dev/zero, /dev/tty.
+/// Открыть файл по пути. Спецфайлы — `/dev/*`, остальное — MKFS (плоские
+/// имена в корне, подкаталоги пока не поддерживаются).
 fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
     let oflags = parse_open_flags(flags)?;
     let file: &'static dyn File = match path {
         "/dev/console" | "/dev/tty" => ConsoleFile::new(oflags),
         "/dev/null" => NullFile::new(),
         "/dev/zero" => ZeroFile::new(),
-        _ => return Err(abi::ENOENT),
+        _ => {
+            let Some(name) = path.strip_prefix('/') else {
+                return Err(abi::ENOENT);
+            };
+            if name.is_empty() || name.contains('/') {
+                return Err(abi::ENOENT);
+            }
+            let create = flags & 0x40 != 0; // O_CREAT
+            let trunc = flags & 0x200 != 0; // O_TRUNC
+            let id = crate::fs::open(name, create, trunc)?;
+            crate::fs::file(id)
+        }
     };
     Ok(FileDesc::new(file, oflags))
 }
