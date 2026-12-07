@@ -1,9 +1,10 @@
-//! Qualcomm IOMMU/SMMU: probe ARM SMMU and qcom,qsmmu-v500.
+//! Qualcomm SMMUv2 / `qcom,qsmmu-v500` core.
 //!
-//! The display SMMU (`apps-smmu@0c600000`) is left initialized by the
-//! bootloader; `qcom,skip-init` tells us not to reset it. This module finds the
-//! context bank for a stream ID and can install a 4 KiB stage-1 LPAE mapping
-//! into the existing page tables (3-level, 4 KiB granule, 39-bit IOVA).
+//! This is a standalone port of the parts of Linux `arm-smmu.c` and
+//! `io-pgtable-arm.c` that the kernel needs: stream matching (SMR/S2CR),
+//! context banks, 4 KiB stage-1 LPAE page tables (3 levels, 39-bit IOVA),
+//! map/unmap, TLB invalidation and fault status. Secure/stage-2 contexts are
+//! deliberately out of scope.
 use crate::arch::aarch64::cache;
 use crate::drivers::mmio::Mmio;
 use crate::fdt::Fdt;
@@ -22,9 +23,10 @@ pub enum SmmuKind {
 pub struct Smmu {
     pub kind: SmmuKind,
     pub mmio: Mmio,
-    pub idr0: u64,
-    pub idr1: u64,
+    pub idr0: u32,
+    pub idr1: u32,
     pub node: &'static str,
+    pub skip_init: bool,
 }
 
 const MAX: usize = 8;
@@ -34,11 +36,427 @@ static MAP_LOCK: SpinLock<()> = SpinLock::new(());
 const SID_DISPLAY: u32 = 0x820;
 const IOVA_BASE: usize = 0x3000_0000;
 const IOVA_LIMIT: usize = 0x4000_0000;
+
+// GR0
+const GR0_SMR: usize = 0x800;
+const GR0_S2CR: usize = 0xc00;
+const GR0_ID0: usize = 0x20;
+const GR0_ID1: usize = 0x24;
+const GR0_SGFSR: usize = 0x48;
+const GR0_TLBIVMID: usize = 0x64;
+const GR0_TLBIALLNSNH: usize = 0x68;
+const GR0_TLBGSYNC: usize = 0x70;
+const GR0_TLBGSTATUS: usize = 0x74;
+
+// GR1
+const GR1_CBAR: usize = 0x0;
+
+// Context bank
+const CB_SCTLR: usize = 0x00;
+const CB_TTBR0: usize = 0x20;
+const CB_TCR: usize = 0x30;
+const CB_S1_MAIR0: usize = 0x38;
+const CB_FSR: usize = 0x58;
+const CB_FAR: usize = 0x60;
+const CB_FSYNR0: usize = 0x68;
+const CB_S1_TLBIVA: usize = 0x600;
+const CB_S1_TLBIALL: usize = 0x618;
+const CB_TLBSYNC: usize = 0x7f0;
+const CB_TLBSTATUS: usize = 0x7f4;
+
+const SMR_VALID: u32 = 1 << 31;
+const S2CR_TYPE_TRANS: u32 = 0;
+const S2CR_CBNDX: u32 = 0xff;
+const CBAR_TYPE_S1_S2_BYPASS: u32 = 1 << 16;
+const SCTLR_M: u32 = 1;
+const SCTLR_AFE: u32 = 1 << 2;
+const SCTLR_TRE: u32 = 1 << 1;
+const ID1_PAGESIZE: u32 = 1 << 31;
+
 const LPAE_TABLE: u64 = 0x3;
 const LPAE_PAGE: u64 = 0x3;
-/// AF | SH inner | NS | AttrIndx=1 (Normal WB) | page.
 const LPAE_ATTR: u64 = (1 << 10) | (3 << 8) | (1 << 5) | (1 << 2) | LPAE_PAGE;
 const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub sid: u32,
+    pub cb: usize,
+    pub asid: u16,
+    pub pgd: usize,
+    pub owned: bool,
+}
+
+const EMPTY_CTX: Option<Context> = None;
+static CONTEXTS: SpinLock<[Option<Context>; 8]> = SpinLock::new([EMPTY_CTX; 8]);
+static DISPLAY_CTX: SpinLock<Option<Context>> = SpinLock::new(None);
+
+fn table_ptr(pa: usize) -> *mut u64 {
+    pa as *mut u64
+}
+
+fn clean_table(pa: usize) {
+    cache::clean_inval_dcache_range(pa, pa + 4096);
+}
+
+fn alloc_table() -> Option<usize> {
+    let p = pmm::alloc_page()?;
+    clean_table(p);
+    Some(p)
+}
+
+impl Smmu {
+    fn cb_page(&self, cb: usize) -> usize {
+        let pgshift = if self.idr1 & ID1_PAGESIZE != 0 { 16 } else { 12 };
+        let numpage = 1usize << (((self.idr1 >> 28) & 0x7) + 1);
+        self.mmio.base() + ((numpage + cb) << pgshift)
+    }
+
+    fn gr1(&self) -> usize {
+        let pgshift = if self.idr1 & ID1_PAGESIZE != 0 { 16 } else { 12 };
+        self.mmio.base() + (1 << pgshift)
+    }
+
+    fn cbar(&self, cb: usize) -> u32 {
+        unsafe { read_volatile((self.gr1() + GR1_CBAR + cb * 4) as *const u32) }
+    }
+
+    fn context_for_sid(&self, sid: u32) -> Option<usize> {
+        let nsmr = (self.idr0 & 0xff) as usize;
+        for i in 0..nsmr {
+            let smr = self.mmio.r32(GR0_SMR + i * 4);
+            if smr & SMR_VALID == 0 {
+                continue;
+            }
+            let id = smr & 0xffff;
+            let mask = (smr >> 16) & 0x7fff;
+            if (sid & !mask) == (id & !mask) {
+                let s2cr = self.mmio.r32(GR0_S2CR + i * 4);
+                if (s2cr & 0x3_0000) >> 16 == S2CR_TYPE_TRANS {
+                    return Some((s2cr & S2CR_CBNDX) as usize);
+                }
+            }
+        }
+        None
+    }
+
+    fn free_smr(&self) -> Option<usize> {
+        let nsmr = (self.idr0 & 0xff) as usize;
+        (0..nsmr).find(|&i| self.mmio.r32(GR0_SMR + i * 4) & SMR_VALID == 0)
+    }
+
+    fn context_used(&self, cb: usize) -> bool {
+        let nsmr = (self.idr0 & 0xff) as usize;
+        (0..nsmr).any(|i| {
+            let s2cr = self.mmio.r32(GR0_S2CR + i * 4);
+            (s2cr & 0x3_0000) >> 16 == S2CR_TYPE_TRANS && (s2cr & S2CR_CBNDX) as usize == cb
+        })
+    }
+
+    /// Basic global reset. On SM6375 the bootloader owns the SMMU, so this is
+    /// only used when `qcom,skip-init` is absent.
+    fn reset(&self) {
+        self.mmio.w32(0x00, 0); // sCR0
+        self.mmio.w32(0x10, 0); // sACR
+        let nsmr = (self.idr0 & 0xff) as usize;
+        for i in 0..nsmr {
+            self.mmio.w32(GR0_SMR + i * 4, 0);
+            self.mmio.w32(GR0_S2CR + i * 4, 0x2_0000); // fault
+        }
+        for cb in 0..((self.idr1 & 0xff) as usize) {
+            unsafe { write_volatile((self.cb_page(cb) + CB_SCTLR) as *mut u32, 0) };
+        }
+        self.mmio.w32(GR0_TLBIALLNSNH, 0);
+        self.mmio.w32(GR0_TLBGSYNC, 0);
+    }
+
+    fn init_context(&self, cb: usize, pgd: usize, asid: u16) {
+        let p = self.cb_page(cb);
+        unsafe {
+            write_volatile((p + CB_SCTLR) as *mut u32, 0);
+            // 39-bit, 4K granule, WBWA walks, inner-shareable.
+            let tcr: u32 = 25 | (1 << 8) | (1 << 10) | (3 << 12);
+            write_volatile((p + CB_TCR) as *mut u32, tcr);
+            write_volatile((p + CB_TTBR0) as *mut u64, (pgd as u64 & ADDR_MASK) | ((asid as u64) << 48));
+            // attr0 = device, attr1 = normal WB.
+            write_volatile((p + CB_S1_MAIR0) as *mut u32, 0x00 | (0xff << 8) | (0x44 << 16));
+            write_volatile((p + CB_SCTLR) as *mut u32, SCTLR_M | SCTLR_AFE | SCTLR_TRE);
+        }
+        // S1 translation, S2 bypass.
+        unsafe { write_volatile((self.gr1() + GR1_CBAR + cb * 4) as *mut u32, CBAR_TYPE_S1_S2_BYPASS) };
+    }
+
+    fn program_stream(&self, smr: usize, sid: u32, cb: usize) {
+        self.mmio.w32(GR0_S2CR + smr * 4, S2CR_TYPE_TRANS | cb as u32);
+        self.mmio.w32(GR0_SMR + smr * 4, SMR_VALID | sid);
+    }
+
+    fn tlbi_all(&self, cb: usize) {
+        let p = self.cb_page(cb);
+        unsafe {
+            write_volatile((p + CB_S1_TLBIALL) as *mut u32, 0);
+            write_volatile((p + CB_TLBSYNC) as *mut u32, 0);
+            for _ in 0..100_000 {
+                if read_volatile((p + CB_TLBSTATUS) as *const u32) & 1 == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn tlbi_iova(&self, cb: usize, iova: usize) {
+        let p = self.cb_page(cb);
+        unsafe {
+            write_volatile((p + CB_S1_TLBIVA) as *mut u32, iova as u32);
+            write_volatile((p + CB_TLBSYNC) as *mut u32, 0);
+            for _ in 0..100_000 {
+                if read_volatile((p + CB_TLBSTATUS) as *const u32) & 1 == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    pub fn fault_status(&self, cb: usize) -> Option<(u32, u32, u32)> {
+        let p = self.cb_page(cb);
+        unsafe {
+            let fsr = read_volatile((p + CB_FSR) as *const u32);
+            if fsr == 0 {
+                return None;
+            }
+            let far = read_volatile((p + CB_FAR) as *const u32);
+            let fsynr = read_volatile((p + CB_FSYNR0) as *const u32);
+            write_volatile((p + CB_FSR) as *mut u32, fsr);
+            Some((fsr, far, fsynr))
+        }
+    }
+
+    pub fn global_fault(&self) -> Option<u32> {
+        let v = self.mmio.r32(GR0_SGFSR);
+        if v != 0 {
+            self.mmio.w32(GR0_SGFSR, v);
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+fn walk_create(pgd: usize, iova: usize) -> Option<*mut u64> {
+    let l1 = table_ptr(pgd);
+    let (i1, i2) = ((iova >> 30) & 0x1ff, (iova >> 21) & 0x1ff);
+    let e1 = unsafe { read_volatile(l1.add(i1)) };
+    let l2 = if e1 & 3 == LPAE_TABLE {
+        table_ptr((e1 & ADDR_MASK) as usize)
+    } else if e1 == 0 {
+        let t = alloc_table()?;
+        unsafe { write_volatile(l1.add(i1), t as u64 | LPAE_TABLE) };
+        clean_table(pgd);
+        table_ptr(t)
+    } else {
+        return None;
+    };
+    let e2 = unsafe { read_volatile(l2.add(i2)) };
+    if e2 & 3 == LPAE_TABLE {
+        return Some(table_ptr((e2 & ADDR_MASK) as usize));
+    }
+    if e2 & 3 == 1 {
+        // Split a 2 MiB block into 512 pages.
+        let t = alloc_table()?;
+        let base = e2 & ADDR_MASK;
+        for k in 0..512 {
+            unsafe { write_volatile((t as *mut u64).add(k), base + (k as u64) * 4096 | LPAE_ATTR) };
+        }
+        unsafe { write_volatile(l2.add(i2), t as u64 | LPAE_TABLE) };
+        clean_table(t);
+        clean_table(l2 as usize);
+        return Some(table_ptr(t));
+    }
+    if e2 == 0 {
+        let t = alloc_table()?;
+        unsafe { write_volatile(l2.add(i2), t as u64 | LPAE_TABLE) };
+        clean_table(l2 as usize);
+        return Some(table_ptr(t));
+    }
+    None
+}
+
+fn map_page(pgd: usize, iova: usize, pa: usize) -> bool {
+    let Some(l3) = walk_create(pgd, iova) else {
+        return false;
+    };
+    let i3 = (iova >> 12) & 0x1ff;
+    let e = unsafe { read_volatile(l3.add(i3)) };
+    if e != 0 {
+        return false;
+    }
+    unsafe { write_volatile(l3.add(i3), (pa as u64 & ADDR_MASK) | LPAE_ATTR) };
+    clean_table(l3 as usize);
+    true
+}
+
+fn unmap_page(pgd: usize, iova: usize) -> bool {
+    let l1 = table_ptr(pgd);
+    let (i1, i2, i3) = ((iova >> 30) & 0x1ff, (iova >> 21) & 0x1ff, (iova >> 12) & 0x1ff);
+    let e1 = unsafe { read_volatile(l1.add(i1)) };
+    if e1 & 3 != LPAE_TABLE {
+        return false;
+    }
+    let l2 = table_ptr((e1 & ADDR_MASK) as usize);
+    let e2 = unsafe { read_volatile(l2.add(i2)) };
+    if e2 & 3 != LPAE_TABLE {
+        return false;
+    }
+    let l3 = table_ptr((e2 & ADDR_MASK) as usize);
+    let e3 = unsafe { read_volatile(l3.add(i3)) };
+    if e3 == 0 {
+        return false;
+    }
+    unsafe { write_volatile(l3.add(i3), 0) };
+    clean_table(l3 as usize);
+    true
+}
+
+fn translate(pgd: usize, iova: usize) -> Option<usize> {
+    let l1 = table_ptr(pgd);
+    let e1 = unsafe { read_volatile(l1.add((iova >> 30) & 0x1ff)) };
+    if e1 & 3 != LPAE_TABLE {
+        return None;
+    }
+    let l2 = table_ptr((e1 & ADDR_MASK) as usize);
+    let e2 = unsafe { read_volatile(l2.add((iova >> 21) & 0x1ff)) };
+    if e2 & 3 == 1 {
+        return Some(((e2 & ADDR_MASK) as usize) | (iova & 0x1f_ffff));
+    }
+    if e2 & 3 != LPAE_TABLE {
+        return None;
+    }
+    let l3 = table_ptr((e2 & ADDR_MASK) as usize);
+    let e3 = unsafe { read_volatile(l3.add((iova >> 12) & 0x1ff)) };
+    if e3 & 3 != LPAE_PAGE {
+        return None;
+    }
+    Some((((e3 & ADDR_MASK) as usize) | (iova & 0xfff)) as usize)
+}
+
+/// Attach a stream ID to a fresh stage-1 context, or reuse the bootloader's
+/// existing SMR mapping. Returns the context descriptor.
+pub fn attach(sid: u32, asid: u16) -> Option<Context> {
+    if let Some(c) = CONTEXTS.lock().iter().flatten().copied().find(|c| c.sid == sid) {
+        return Some(c);
+    }
+    let smmu = SMMUS.lock().iter().flatten().copied().next()?;
+    let _g = MAP_LOCK.lock();
+
+    let (smr, cb, pgd, owned) = if let Some(cb) = smmu.context_for_sid(sid) {
+        let p = smmu.cb_page(cb);
+        let ttbr = unsafe { read_volatile((p + CB_TTBR0) as *const u64) };
+        let pgd = (ttbr & ADDR_MASK) as usize;
+        if pgd == 0 {
+            let pgd = alloc_table()?;
+            smmu.init_context(cb, pgd, asid);
+            (usize::MAX, cb, pgd, true)
+        } else {
+            (usize::MAX, cb, pgd, false)
+        }
+    } else {
+        let smr = smmu.free_smr()?;
+        let numcb = (smmu.idr1 & 0xff) as usize;
+        let cb = (0..numcb).rev().find(|&c| !smmu.context_used(c))?;
+        let pgd = alloc_table()?;
+        smmu.init_context(cb, pgd, asid);
+        smmu.program_stream(smr, sid, cb);
+        (smr, cb, pgd, true)
+    };
+    let _ = smr;
+    let ctx = Context { sid, cb, asid, pgd, owned };
+    if let Some(slot) = CONTEXTS.lock().iter_mut().find(|s| s.is_none()) {
+        *slot = Some(ctx);
+    }
+    if sid == SID_DISPLAY {
+        *DISPLAY_CTX.lock() = Some(ctx);
+    }
+    Some(ctx)
+}
+
+pub fn map(ctx: &Context, iova: usize, pa: usize, len: usize) -> bool {
+    if iova & 0xfff != 0 || pa & 0xfff != 0 || len == 0 || len & 0xfff != 0 {
+        return false;
+    }
+    let _g = MAP_LOCK.lock();
+    for off in (0..len).step_by(4096) {
+        if !map_page(ctx.pgd, iova + off, pa + off) {
+            for undo in (0..off).step_by(4096) {
+                let _ = unmap_page(ctx.pgd, iova + undo);
+            }
+            return false;
+        }
+    }
+    if let Some(smmu) = SMMUS.lock().iter().flatten().copied().next() {
+        for off in (0..len).step_by(4096) {
+            smmu.tlbi_iova(ctx.cb, iova + off);
+        }
+    }
+    true
+}
+
+pub fn unmap(ctx: &Context, iova: usize, len: usize) -> bool {
+    if iova & 0xfff != 0 || len == 0 || len & 0xfff != 0 {
+        return false;
+    }
+    let _g = MAP_LOCK.lock();
+    let mut ok = true;
+    for off in (0..len).step_by(4096) {
+        ok &= unmap_page(ctx.pgd, iova + off);
+    }
+    if let Some(smmu) = SMMUS.lock().iter().flatten().copied().next() {
+        smmu.tlbi_all(ctx.cb);
+    }
+    ok
+}
+
+pub fn translate_iova(ctx: &Context, iova: usize) -> Option<usize> {
+    translate(ctx.pgd, iova)
+}
+
+fn scan_free_iova(pgd: usize) -> Option<usize> {
+    let mut iova = IOVA_BASE;
+    while iova < IOVA_LIMIT {
+        if translate(pgd, iova).is_none() {
+            return Some(iova);
+        }
+        iova += 4096;
+    }
+    None
+}
+
+/// Map a display buffer. If no 39-bit LPAE context is available, returns None.
+pub fn map_display_buffer(pa: usize) -> Option<usize> {
+    let ctx = *DISPLAY_CTX.lock();
+    let ctx = match ctx {
+        Some(c) => c,
+        None => attach(SID_DISPLAY, 1)?,
+    };
+    let iova = scan_free_iova(ctx.pgd)?;
+    if !map(&ctx, iova, pa, 4096) {
+        return None;
+    }
+    crate::kprintln!(
+        "iommu: display SID {:#x} cb {} iova {:#x} <- pa {:#x}",
+        ctx.sid,
+        ctx.cb,
+        iova,
+        pa
+    );
+    Some(iova)
+}
+
+pub fn display_context() -> Option<(usize, usize)> {
+    let c = (*DISPLAY_CTX.lock())?;
+    Some((c.cb, c.pgd))
+}
 
 pub fn probe(fdt: &Fdt) -> usize {
     let mut found = [None; MAX];
@@ -61,17 +479,21 @@ pub fn probe(fdt: &Fdt) -> usize {
                 return true;
             }
             if let Some(mmio) = Mmio::map(base as usize, size as usize) {
-                // ARM SMMU: IDR0 @ 0x20, IDR1 @ 0x24.
-                let idr0 = mmio.r32(0x20) as u64;
-                let idr1 = mmio.r32(0x24) as u64;
-                found[n] = Some(Smmu { kind, mmio, idr0, idr1, node: node.name });
+                let idr0 = mmio.r32(GR0_ID0);
+                let idr1 = mmio.r32(GR0_ID1);
+                let skip_init = node.prop("qcom,skip-init").is_some();
+                let s = Smmu { kind, mmio, idr0, idr1, node: node.name, skip_init };
+                if !skip_init {
+                    s.reset();
+                }
+                found[n] = Some(s);
                 n += 1;
             }
         }
         true
     });
     if n != 0 {
-        crate::kprintln!("iommu: {} SMMU blocks", n);
+        crate::kprintln!("iommu: {} SMMU blocks (SMMUv2/qsmmu-v500)", n);
     }
     *SMMUS.lock() = found;
     n
@@ -85,159 +507,9 @@ pub fn first() -> Option<Smmu> {
     SMMUS.lock().iter().flatten().copied().next()
 }
 
-impl Smmu {
-    fn cb_regs(&self, cb: usize) -> usize {
-        let id1 = self.mmio.r32(0x24);
-        let pgshift = if id1 & (1 << 31) != 0 { 16 } else { 12 };
-        let numpage = 1usize << (((id1 >> 28) & 0x7) + 1);
-        self.mmio.base() + ((numpage + cb) << pgshift)
-    }
-
-    /// Find the context bank configured for a stream ID by the bootloader.
-    fn context_for_sid(&self, sid: u32) -> Option<usize> {
-        let id0 = self.mmio.r32(0x20);
-        let nsmr = (id0 & 0xff) as usize;
-        for i in 0..nsmr {
-            let smr = self.mmio.r32(0x800 + i * 4);
-            if smr & (1 << 31) == 0 {
-                continue;
-            }
-            let id = smr & 0xffff;
-            let mask = (smr >> 16) & 0x7fff;
-            if (sid & !mask) != (id & !mask) {
-                continue;
-            }
-            let s2cr = self.mmio.r32(0xc00 + i * 4);
-            if (s2cr >> 16) & 0x3 == 0 {
-                // S2CR_TYPE_TRANS
-                return Some((s2cr & 0xff) as usize);
-            }
-        }
-        None
-    }
-}
-
-fn table_ptr(pa: usize) -> *mut u64 {
-    pa as *mut u64
-}
-
-fn clean_table(pa: usize) {
-    cache::clean_inval_dcache_range(pa, pa + 4096);
-}
-
-fn alloc_table() -> Option<usize> {
-    let p = pmm::alloc_page()?;
-    clean_table(p);
-    Some(p)
-}
-
-/// Install a 4 KiB stage-1 mapping into the existing 3-level LPAE tables.
-fn map_existing_lpae(cb: usize, iova: usize, pa: usize) -> bool {
-    // TTBR0 is a 64-bit register in the context bank page.
-    let ttbr = unsafe { read_volatile((cb + 0x20) as *const u64) };
-    let l1 = (ttbr & ADDR_MASK) as *mut u64;
-    if l1.is_null() {
-        return false;
-    }
-    let (i1, i2, i3) = ((iova >> 30) & 0x1ff, (iova >> 21) & 0x1ff, (iova >> 12) & 0x1ff);
-    let e1 = unsafe { read_volatile(l1.add(i1)) };
-    let l2 = if e1 & 3 == LPAE_TABLE {
-        (e1 & ADDR_MASK) as *mut u64
-    } else if e1 == 0 {
-        let Some(t) = alloc_table() else { return false };
-        unsafe { write_volatile(l1.add(i1), t as u64 | LPAE_TABLE) };
-        clean_table(l1 as usize);
-        t as *mut u64
-    } else {
-        return false; // 1 GiB block or bad descriptor
-    };
-    let e2 = unsafe { read_volatile(l2.add(i2)) };
-    let l3 = if e2 & 3 == LPAE_TABLE {
-        (e2 & ADDR_MASK) as *mut u64
-    } else if e2 & 3 == 1 {
-        // Split a 2 MiB block into 512 pages.
-        let Some(t) = alloc_table() else { return false };
-        let base = e2 & ADDR_MASK;
-        for k in 0..512 {
-            unsafe { write_volatile((t as *mut u64).add(k), base + (k as u64) * 4096 | LPAE_ATTR) };
-        }
-        unsafe { write_volatile(l2.add(i2), t as u64 | LPAE_TABLE) };
-        clean_table(t);
-        clean_table(l2 as usize);
-        t as *mut u64
-    } else if e2 == 0 {
-        let Some(t) = alloc_table() else { return false };
-        unsafe { write_volatile(l2.add(i2), t as u64 | LPAE_TABLE) };
-        clean_table(l2 as usize);
-        t as *mut u64
-    } else {
-        return false;
-    };
-    let e3 = unsafe { read_volatile(l3.add(i3)) };
-    if e3 != 0 {
-        return false; // occupied IOVA
-    }
-    unsafe { write_volatile(l3.add(i3), (pa as u64 & ADDR_MASK) | LPAE_ATTR) };
-    clean_table(l3 as usize);
-    true
-}
-
-fn tlb_invalidate(cb: usize, iova: usize) {
-    unsafe {
-        write_volatile((cb + 0x600) as *mut u32, iova as u32); // CB_S1_TLBIVA
-        write_volatile((cb + 0x7f0) as *mut u32, 0); // CB_TLBSYNC
-        for _ in 0..100_000 {
-            let st = read_volatile((cb + 0x7f4) as *const u32);
-            if st & 1 == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
-/// Map one 4 KiB PMM page for the display stream (SID 0x820) and return its
-/// IOVA. Returns `None` if the bootloader context is not 3-level LPAE 39-bit
-/// or if no free IOVA slot is found.
-pub fn map_display_buffer(pa: usize) -> Option<usize> {
-    if pa & 0xfff != 0 {
-        return None;
-    }
+/// Report and clear any pending display-context fault.
+pub fn display_fault() -> Option<(u32, u32, u32)> {
+    let ctx = (*DISPLAY_CTX.lock())?;
     let smmu = SMMUS.lock().iter().flatten().copied().next()?;
-    let _g = MAP_LOCK.lock();
-    let Some(cbndx) = smmu.context_for_sid(SID_DISPLAY) else {
-        crate::kprintln!("iommu: no context bank for display SID {:#x}", SID_DISPLAY);
-        return None;
-    };
-    let cb = smmu.cb_regs(cbndx);
-    let tcr = unsafe { read_volatile((cb + 0x30) as *const u32) };
-    let t0sz = tcr & 0x3f;
-    let tg0 = (tcr >> 14) & 0x3;
-    if t0sz != 25 || tg0 != 0 {
-        crate::kprintln!("iommu: display CB {} unsupported TCR {:#x}", cbndx, tcr);
-        return None;
-    }
-    let mut iova = IOVA_BASE;
-    while iova < IOVA_LIMIT {
-        if map_existing_lpae(cb, iova, pa) {
-            tlb_invalidate(cb, iova);
-            crate::kprintln!(
-                "iommu: display SID {:#x} cb {} iova {:#x} <- pa {:#x}",
-                SID_DISPLAY,
-                cbndx,
-                iova,
-                pa
-            );
-            return Some(iova);
-        }
-        iova += 4096;
-    }
-    None
-}
-
-pub fn display_context() -> Option<(usize, usize)> {
-    let smmu = SMMUS.lock().iter().flatten().copied().next()?;
-    let cb = smmu.context_for_sid(SID_DISPLAY)?;
-    let base = smmu.cb_regs(cb);
-    Some((cb, base))
+    smmu.fault_status(ctx.cb)
 }
