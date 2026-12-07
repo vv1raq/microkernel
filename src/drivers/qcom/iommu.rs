@@ -98,6 +98,8 @@ const LPAE_BLOCK: u64 = 0x1;
 const LPAE_ATTR_COMMON: u64 = (1 << 10) | (3 << 8) | (1 << 5) | (1 << 2);
 const LPAE_ATTR: u64 = LPAE_ATTR_COMMON | LPAE_PAGE;
 const LPAE_ATTR_BLOCK: u64 = LPAE_ATTR_COMMON | LPAE_BLOCK;
+const LPAE_ATTR_S2: u64 = LPAE_ATTR_COMMON | (3 << 6) | LPAE_PAGE;
+const LPAE_ATTR_S2_BLOCK: u64 = LPAE_ATTR_COMMON | (3 << 6) | LPAE_BLOCK;
 const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 const L1_BLOCK: usize = 1 << 30;
 const L2_BLOCK: usize = 1 << 21;
@@ -111,8 +113,11 @@ pub struct Context {
     pub sid: u32,
     pub cb: usize,
     pub asid: u16,
+    pub vmid: u16,
     pub pgd: usize,
     pub owned: bool,
+    pub stage2: bool,
+    pub secure: bool,
 }
 
 const EMPTY_CTX: Option<Context> = None;
@@ -212,6 +217,21 @@ impl Smmu {
         }
         self.mmio.w32(GR0_TLBIALLNSNH, 0);
         self.mmio.w32(GR0_TLBGSYNC, 0);
+    }
+
+    fn init_context_s2(&self, cb: usize, vttbr: usize, vmid: u16) {
+        let p = self.cb_page(cb);
+        unsafe {
+            write_volatile((p + CB_SCTLR) as *mut u32, 0);
+            // Stage-2 VTCR: 39-bit IPA, 4K granule, WBWA walks.
+            let vtcr: u32 = 25 | (1 << 8) | (1 << 10) | (3 << 12);
+            write_volatile((p + CB_TCR) as *mut u32, vtcr);
+            write_volatile((p + CB_TTBR0) as *mut u64, (vttbr as u64 & ADDR_MASK) | ((vmid as u64) << 48));
+            write_volatile((p + CB_SCTLR) as *mut u32, SCTLR_M | SCTLR_AFE | SCTLR_TRE);
+        }
+        // CBAR_TYPE = S2_TRANS, VMID in the low byte.
+        let cbar = (vmid as u32) & 0xff;
+        unsafe { write_volatile((self.gr1() + GR1_CBAR + cb * 4) as *mut u32, cbar) };
     }
 
     fn init_context(&self, cb: usize, pgd: usize, asid: u16) {
@@ -343,7 +363,7 @@ fn walk_create(pgd: usize, iova: usize) -> Option<*mut u64> {
     None
 }
 
-fn map_page(pgd: usize, iova: usize, pa: usize) -> bool {
+fn map_page_attr(pgd: usize, iova: usize, pa: usize, attr: u64) -> bool {
     let Some(l3) = walk_create(pgd, iova) else {
         return false;
     };
@@ -352,19 +372,23 @@ fn map_page(pgd: usize, iova: usize, pa: usize) -> bool {
     if e != 0 {
         return false;
     }
-    unsafe { write_volatile(l3.add(i3), (pa as u64 & ADDR_MASK) | LPAE_ATTR) };
+    unsafe { write_volatile(l3.add(i3), (pa as u64 & ADDR_MASK) | attr) };
     clean_table(l3 as usize);
     true
 }
 
-fn map_block(pgd: usize, iova: usize, pa: usize, level: usize) -> bool {
+fn map_page(pgd: usize, iova: usize, pa: usize) -> bool {
+    map_page_attr(pgd, iova, pa, LPAE_ATTR)
+}
+
+fn map_block_attr(pgd: usize, iova: usize, pa: usize, level: usize, attr: u64) -> bool {
     if level == 1 {
         let l1 = table_ptr(pgd);
         let i1 = (iova >> 30) & 0x1ff;
         if unsafe { read_volatile(l1.add(i1)) } != 0 {
             return false;
         }
-        unsafe { write_volatile(l1.add(i1), (pa as u64 & ADDR_MASK) | LPAE_ATTR_BLOCK) };
+        unsafe { write_volatile(l1.add(i1), (pa as u64 & ADDR_MASK) | attr) };
         clean_table(pgd);
         return true;
     }
@@ -385,9 +409,13 @@ fn map_block(pgd: usize, iova: usize, pa: usize, level: usize) -> bool {
     if unsafe { read_volatile(l2.add(i2)) } != 0 {
         return false;
     }
-    unsafe { write_volatile(l2.add(i2), (pa as u64 & ADDR_MASK) | LPAE_ATTR_BLOCK) };
+    unsafe { write_volatile(l2.add(i2), (pa as u64 & ADDR_MASK) | attr) };
     clean_table(l2 as usize);
     true
+}
+
+fn map_block(pgd: usize, iova: usize, pa: usize, level: usize) -> bool {
+    map_block_attr(pgd, iova, pa, level, LPAE_ATTR_BLOCK)
 }
 
 fn unmap_page(pgd: usize, iova: usize) -> bool {
@@ -464,7 +492,7 @@ pub fn attach(sid: u32, asid: u16) -> Option<Context> {
         (smr, cb, pgd, true)
     };
     let _ = smr;
-    let ctx = Context { sid, cb, asid, pgd, owned };
+    let ctx = Context { sid, cb, asid, vmid: 0, pgd, owned, stage2: false, secure: false };
     if let Some(slot) = CONTEXTS.lock().iter_mut().find(|s| s.is_none()) {
         *slot = Some(ctx);
     }
@@ -472,6 +500,40 @@ pub fn attach(sid: u32, asid: u16) -> Option<Context> {
         *DISPLAY_CTX.lock() = Some(ctx);
     }
     Some(ctx)
+}
+
+/// Attach a stream ID using a stage-2 (IPA -> PA) context. The IPA is the
+/// address the device sees; call `map()` with `ctx.stage2 == true`.
+pub fn attach_stage2(sid: u32, vmid: u16) -> Option<Context> {
+    if CONTEXTS.lock().iter().flatten().any(|c| c.sid == sid) {
+        return None;
+    }
+    let smmu = SMMUS.lock().iter().flatten().copied().next()?;
+    if !smmu.features.stage2 {
+        crate::kprintln!("iommu: stage-2 not supported by this SMMU");
+        return None;
+    }
+    let _g = MAP_LOCK.lock();
+    let smr = smmu.free_smr()?;
+    let cb = (0..smmu.features.num_cb)
+        .rev()
+        .find(|&c| !smmu.context_used(c))?;
+    let pgd = alloc_table()?;
+    smmu.init_context_s2(cb, pgd, vmid);
+    smmu.program_stream(smr, sid, cb);
+    let ctx = Context { sid, cb, asid: 0, vmid, pgd, owned: true, stage2: true, secure: false };
+    if let Some(slot) = CONTEXTS.lock().iter_mut().find(|s| s.is_none()) {
+        *slot = Some(ctx);
+    }
+    Some(ctx)
+}
+
+/// Secure context banks are programmed by the secure monitor/TZ. Non-secure
+/// EL1 cannot write them safely, so this returns an explicit diagnostic
+/// instead of touching secure SMMU state.
+pub fn attach_secure(_sid: u32, _asid: u16) -> Option<Context> {
+    crate::kprintln!("iommu: secure context requires TZ/EL3; not programmed from NS EL1");
+    None
 }
 
 fn unmap_any(pgd: usize, iova: usize) -> bool {
@@ -515,12 +577,17 @@ pub fn map(ctx: &Context, iova: usize, pa: usize, len: usize) -> bool {
     while off < len {
         let (i, p) = (iova + off, pa + off);
         let rem = len - off;
-        let ok = if i & (L1_BLOCK - 1) == 0 && p & (L1_BLOCK - 1) == 0 && rem >= L1_BLOCK {
-            map_block(ctx.pgd, i, p, 1)
-        } else if i & (L2_BLOCK - 1) == 0 && p & (L2_BLOCK - 1) == 0 && rem >= L2_BLOCK {
-            map_block(ctx.pgd, i, p, 2)
+        let (page_attr, block_attr) = if ctx.stage2 {
+            (LPAE_ATTR_S2, LPAE_ATTR_S2_BLOCK)
         } else {
-            map_page(ctx.pgd, i, p)
+            (LPAE_ATTR, LPAE_ATTR_BLOCK)
+        };
+        let ok = if i & (L1_BLOCK - 1) == 0 && p & (L1_BLOCK - 1) == 0 && rem >= L1_BLOCK {
+            map_block_attr(ctx.pgd, i, p, 1, block_attr)
+        } else if i & (L2_BLOCK - 1) == 0 && p & (L2_BLOCK - 1) == 0 && rem >= L2_BLOCK {
+            map_block_attr(ctx.pgd, i, p, 2, block_attr)
+        } else {
+            map_page_attr(ctx.pgd, i, p, page_attr)
         };
         if !ok {
             for undo in (0..off).step_by(4096) {
