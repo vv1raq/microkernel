@@ -61,6 +61,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
 
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
+            if config::BOOT_FB_CONSOLE && console::fbcon::init(fdt.as_ref()) {
+                kprintln!("fbcon: screen output enabled");
+            }
             let (total, free) = mm::pmm::stats();
             kprintln!("MMU enabled, PMM: {} / {} pages free", free, total);
         }

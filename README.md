@@ -42,7 +42,9 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
   capability, and `irq_register`/`irq_wait`/`irq_unregister` route a hardware
   SPI to a blocking EL0 thread (kernel masks the IRQ on delivery)
 - FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375, TX + RX by
-  IRQ (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
+  IRQ. Framebuffer console mirrors output to the panel/splash buffer, so logs
+  and panic do not depend on UART (bring-up notes in
+  [`docs/sm6375.md`](docs/sm6375.md))
 - Qualcomm APPS watchdog driver (disables or feeds `qcom,msm-watchdog`)
 - SM6375 platform bring-up: clock/reset/regulator/pinctrl/IPCC, SPMI/PMIC,
   GENI I2C/SPI, UFS HCI/PHY, MDSS/DSI, DWC3 USB, TSENS, EPSS, MPM/PDC,

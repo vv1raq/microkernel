@@ -72,6 +72,14 @@ EL0, запуск возможен и на EL2 (virtualization=on).
 * VFS: fd-таблица на процесс, `open/read/write/close/stat/lseek/unlink/readdir`,
   спецфайлы `/dev/*`.
 
+## Консоль
+
+Вывод идёт одновременно в UART (если он есть) и в framebuffer. Framebuffer
+console использует `simple-framebuffer` или Qualcomm `splash_region`
+(continuous splash) с fallback-разрешением 1080×2400×32; на реальном
+устройстве это позволяет видеть лог/panic/shell без UART. Ввод при этом
+по-прежнему требует UART (или будущего USB/тач-драйвера).
+
 ## Пользовательская среда
 
 EL0-образ (`user/init.S`) — позиционно-независимый код: тесты ядра и

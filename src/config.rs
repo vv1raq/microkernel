@@ -36,6 +36,12 @@ pub const BACKTRACE_MAX_DEPTH: usize = 24;
 pub const BOOT_SELFTEST_EXCEPTION: bool = false;
 /// Запускать EL0-shell после самотестов.
 pub const BOOT_SHELL: bool = true;
+/// Framebuffer-консоль: если в DT есть splash_region/simple-framebuffer,
+/// вывод дублируется на экран. Значения ниже — fallback для veux.
+pub const FB_DEFAULT_WIDTH: u32 = 1080;
+pub const FB_DEFAULT_HEIGHT: u32 = 2400;
+pub const FB_DEFAULT_BPP: u32 = 32;
+pub const BOOT_FB_CONSOLE: bool = true;
 /// Включить PAN (Privileged Access Never), если CPU его поддерживает.
 /// Ядро работает с пользовательской памятью через физические адреса, поэтому
 /// PAN не мешает copy_to/from_user, но блокирует случайный доступ к EL0-VA.

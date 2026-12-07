@@ -45,6 +45,20 @@ rm hello.txt
 > переполниться. Для воспроизводимого теста отправляйте символы с задержкой
 > ~50–100 мс (интерактивный ввод с клавиатуры работает штатно).
 
+## Framebuffer console
+
+Проверка без реального экрана — через RAM-буфер:
+
+```bash
+qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -smp 8 \
+  -m 512M -kernel kernel.bin -nographic \
+  -append 'fbcon=320x200-32@0x50000000'
+```
+
+В логе должно появиться `fbcon: screen output enabled`. На veux ядро
+автоматически использует `splash_region` из DTB. Если изображение смещено,
+задайте stride в bootargs: `fbcon=1080x2400-32@0x85200000,4352`.
+
 ## Загрузочный образ SM6375
 
 ```bash

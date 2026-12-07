@@ -1,0 +1,370 @@
+//! Framebuffer console.
+//!
+//! На реальном устройстве UART часто недоступен. Загрузчик Android/Qualcomm
+//! оставляет включённым continuous splash и регион `splash_region` в
+//! reserved-memory: MDSS продолжает сканировать этот буфер. Мы пишем в него
+//! текст (8x16 font), поэтому лог, panic и shell-вывод видны на экране.
+//!
+//! Источники буфера по приоритету:
+//! 1. `simple-framebuffer` (если DT его описывает);
+//! 2. reserved-memory узел с `splash` в имени;
+//! 3. bootarg `fbcon=WxH-BPP@HEX[,STRIDE]` (override).
+//!
+//! Запись идёт в identity-mapped RAM (splash не no-map), после каждого
+//! глифа/скролла D-кэш очищается, иначе MDSS прочитает старые пиксели.
+use super::font8x16::{FONT, FONT_H, FONT_W};
+use crate::arch::aarch64::cache;
+use crate::config;
+use crate::fdt::Fdt;
+use crate::mm::mmu;
+use crate::sync::SpinLock;
+
+#[derive(Clone, Copy)]
+struct Fb {
+    enabled: bool,
+    /// Нужно ли чистить D-кэш (Normal WB mapping).
+    cached: bool,
+    base: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bpp: u32,
+    cols: u32,
+    rows: u32,
+    cx: u32,
+    cy: u32,
+}
+
+const OFF: Fb = Fb {
+    enabled: false,
+    cached: false,
+    base: 0,
+    width: 0,
+    height: 0,
+    stride: 0,
+    bpp: 0,
+    cols: 0,
+    rows: 0,
+    cx: 0,
+    cy: 0,
+};
+
+static FB: SpinLock<Fb> = SpinLock::new(OFF);
+
+fn align_up(v: u32, a: u32) -> u32 {
+    (v + a - 1) & !(a - 1)
+}
+
+/// Разобрать `fbcon=WxH-BPP@HEX[,STRIDE]` / `fbcon=off`.
+fn parse_bootarg(args: Option<&str>) -> Option<(u32, u32, u32, usize, Option<u32>, bool)> {
+    let args = args?;
+    let pos = args.find("fbcon=")?;
+    let s = &args[pos + 6..];
+    let end = s.find([' ', '\0']).unwrap_or(s.len());
+    let s = &s[..end];
+    if s == "off" {
+        return Some((0, 0, 0, 0, None, true));
+    }
+    let (dims, addr_part) = s.split_once('@')?;
+    let (wh, bpp_s) = dims.split_once('-')?;
+    let (w_s, h_s) = wh.split_once('x')?;
+    let (addr_s, stride_s) = addr_part.split_once(',').map_or((addr_part, None), |(a, s)| (a, Some(s)));
+    let w = w_s.parse().ok()?;
+    let h = h_s.parse().ok()?;
+    let bpp = bpp_s.parse().ok()?;
+    let addr = usize::from_str_radix(addr_s.trim_start_matches("0x"), 16).ok()?;
+    let stride = stride_s.and_then(|s| s.parse().ok());
+    Some((w, h, bpp, addr, stride, false))
+}
+
+fn panel_dims(fdt: &Fdt) -> (u32, u32) {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    fdt.walk(|n| {
+        if w == 0 {
+            w = n.prop_u32("qcom,mdss-dsi-panel-width").unwrap_or(0);
+        }
+        if h == 0 {
+            h = n.prop_u32("qcom,mdss-dsi-panel-height").unwrap_or(0);
+        }
+        true
+    });
+    (w, h)
+}
+
+/// Инициализировать framebuffer console. Возвращает `true`, если экран есть.
+pub fn init(fdt: Option<&Fdt>) -> bool {
+    let Some(fdt) = fdt else {
+        return false;
+    };
+    let user = parse_bootarg(fdt.bootargs());
+    if let Some((_, _, _, _, _, true)) = user {
+        return false; // fbcon=off
+    }
+
+    let mut simple: Option<(usize, usize, u32, u32, u32, u32)> = None; // base,size,w,h,stride,fmt
+    let mut splash: Option<(usize, usize)> = None;
+    fdt.walk(|n| {
+        if n.has_compatible("simple-framebuffer") {
+            if let Some((base, size)) = n.reg(0) {
+                let w = n.prop_u32("width").unwrap_or(0);
+                let h = n.prop_u32("height").unwrap_or(0);
+                let stride = n.prop_u32("stride").unwrap_or(0);
+                let fmt = n.prop_u32("format").unwrap_or(0);
+                if base != 0 && size != 0 {
+                    simple = Some((base as usize, size as usize, w, h, stride, fmt));
+                }
+            }
+        }
+        if n.parent == "reserved-memory" && n.name.contains("splash") {
+            if let Some((base, size)) = n.reg(0) {
+                if base != 0 && size != 0 {
+                    splash = Some((base as usize, size as usize));
+                }
+            }
+        }
+        true
+    });
+
+    let (pw, ph) = panel_dims(fdt);
+    let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) = (0u32, 0u32, 32u32, 0usize, 0usize, None);
+    if let Some((b, s, sw, sh, ss, _fmt)) = simple {
+        base = b;
+        size = s;
+        w = sw;
+        h = sh;
+        bpp = if sw != 0 && sh != 0 && s >= sw as usize * sh as usize * 4 {
+            32
+        } else if sw != 0 && sh != 0 && s >= sw as usize * sh as usize * 2 {
+            16
+        } else {
+            config::FB_DEFAULT_BPP
+        };
+        stride_override = if ss != 0 { Some(ss) } else { None };
+    } else if let Some((b, s)) = splash {
+        base = b;
+        size = s;
+        w = pw;
+        h = ph;
+        bpp = config::FB_DEFAULT_BPP;
+    } else if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
+        w = uw;
+        h = uh;
+        bpp = ubpp;
+        base = uaddr;
+        stride_override = ustride;
+        size = usize::MAX / 2;
+    }
+
+    if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
+        // Bootarg override имеет приоритет над автоопределением.
+        if uaddr != 0 {
+            w = uw;
+            h = uh;
+            bpp = ubpp;
+            base = uaddr;
+            stride_override = ustride;
+            if size == 0 {
+                size = usize::MAX / 2;
+            }
+        }
+    }
+
+    if base == 0 {
+        return false;
+    }
+    // У Qualcomm splash-регион есть, а панельные props в DTB могут
+    // отсутствовать — используем размеры veux по умолчанию.
+    if w == 0 {
+        w = config::FB_DEFAULT_WIDTH;
+    }
+    if h == 0 {
+        h = config::FB_DEFAULT_HEIGHT;
+    }
+    if bpp < 16 || bpp > 32 {
+        return false;
+    }
+
+    let mut stride = stride_override.unwrap_or_else(|| w * bpp / 8);
+    if stride < w * bpp / 8 {
+        stride = w * bpp / 8;
+    }
+    let need = stride as usize * h as usize;
+    if size != usize::MAX / 2 && need > size {
+        // Возможно, загрузчик использовал выравненный stride.
+        let aligned = align_up(w * bpp / 8, 128);
+        if aligned as usize * h as usize <= size {
+            stride = aligned;
+        } else {
+            return false;
+        }
+    }
+
+    // splash живёт в RAM и уже identity-mapped (Normal WB); simplefb может
+    // быть в no-map, тогда мапим как Device.
+    let cached = match mmu::map_device(base, need.max(0x1000)) {
+        Ok(()) => false, // только что замапили как Device
+        // RAM уже отображена 2 MiB блоком: map_page вернёт Conflict, но
+        // это Normal-память, и её нужно чистить из D-кэша.
+        Err(mmu::MapError::Exists) | Err(mmu::MapError::Conflict) => true,
+        Err(_) => return false,
+    };
+
+    let mut fb = Fb {
+        enabled: true,
+        cached,
+        base,
+        width: w,
+        height: h,
+        stride,
+        bpp,
+        cols: w / FONT_W as u32,
+        rows: h / FONT_H as u32,
+        cx: 0,
+        cy: 0,
+    };
+    // Очистить экран.
+    clear_fb(&fb);
+    fb.cy = 0;
+    fb.cx = 0;
+    *FB.lock() = fb;
+    true
+}
+
+fn draw_pixel(fb: &Fb, x: u32, y: u32, on: bool) {
+    if x >= fb.width || y >= fb.height {
+        return;
+    }
+    let off = y as usize * fb.stride as usize + x as usize * (fb.bpp as usize / 8);
+    let addr = fb.base + off;
+    unsafe {
+        match fb.bpp {
+            32 => core::ptr::write_unaligned(addr as *mut u32, if on { 0xffff_ffff } else { 0 }),
+            24 => {
+                let c = if on { 0xffu32 } else { 0 };
+                core::ptr::write_unaligned(addr as *mut u8, c as u8);
+                core::ptr::write_unaligned((addr + 1) as *mut u8, c as u8);
+                core::ptr::write_unaligned((addr + 2) as *mut u8, c as u8);
+            }
+            _ => core::ptr::write_unaligned(addr as *mut u16, if on { 0xffff } else { 0 }),
+        }
+    }
+}
+
+fn clean_rect(fb: &Fb, x0: u32, y0: u32, w: u32, h: u32) {
+    if !fb.cached {
+        return;
+    }
+    let start = fb.base + y0 as usize * fb.stride as usize + x0 as usize * (fb.bpp as usize / 8);
+    let end = start + (h.saturating_sub(1)) as usize * fb.stride as usize + w as usize * (fb.bpp as usize / 8);
+    cache::clean_inval_dcache_range(start, end);
+}
+
+fn clear_fb(fb: &Fb) {
+    unsafe {
+        core::ptr::write_bytes(fb.base as *mut u8, 0, fb.stride as usize * fb.height as usize);
+    }
+    if fb.cached {
+        cache::clean_inval_dcache_range(fb.base, fb.base + fb.stride as usize * fb.height as usize);
+    }
+}
+
+fn scroll(g: &mut Fb) {
+    let row = g.stride as usize * FONT_H;
+    let total = g.stride as usize * g.height as usize;
+    unsafe {
+        core::ptr::copy(fb_ptr(g.base + row), g.base as *mut u8, total - row);
+        core::ptr::write_bytes((g.base + total - row) as *mut u8, 0, row);
+    }
+    if g.cached {
+        cache::clean_inval_dcache_range(g.base, g.base + total);
+    }
+    g.cy = g.rows.saturating_sub(1);
+}
+
+fn fb_ptr(p: usize) -> *const u8 {
+    p as *const u8
+}
+
+fn putc(g: &mut Fb, c: u8) {
+    match c {
+        b'\n' => {
+            g.cx = 0;
+            g.cy += 1;
+        }
+        b'\r' => g.cx = 0,
+        b'\t' => {
+            g.cx = (g.cx + 4) & !3;
+        }
+        0x08 => {
+            if g.cx > 0 {
+                g.cx -= 1;
+            }
+            draw_glyph(g, b' ');
+        }
+        b'\0' => {}
+        _ => draw_glyph(g, c),
+    }
+    if g.cx >= g.cols {
+        g.cx = 0;
+        g.cy += 1;
+    }
+    while g.cy >= g.rows {
+        scroll(g);
+    }
+}
+
+fn draw_glyph(g: &mut Fb, c: u8) {
+    let idx = if (32..127).contains(&c) { (c - 32) as usize } else { (b'?' - 32) as usize };
+    let glyph = &FONT[idx];
+    let x0 = g.cx * FONT_W as u32;
+    let y0 = g.cy * FONT_H as u32;
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..FONT_W {
+            draw_pixel(g, x0 + col as u32, y0 + row as u32, bits & (1 << col) != 0);
+        }
+    }
+    clean_rect(g, x0, y0, FONT_W as u32, FONT_H as u32);
+    g.cx += 1;
+}
+
+/// Обычный вывод (под общим console lock).
+pub fn write_bytes(bytes: &[u8]) {
+    let mut g = FB.lock();
+    if !g.enabled {
+        return;
+    }
+    for &b in bytes {
+        putc(&mut g, b);
+    }
+}
+
+pub fn write_str(s: &str) {
+    write_bytes(s.as_bytes());
+}
+
+/// Вывод из panic/exception: не блокируется, если fbcon уже занят.
+pub fn emergency_write(s: &str) {
+    if let Some(mut g) = FB.try_lock() {
+        if !g.enabled {
+            return;
+        }
+        for &b in s.as_bytes() {
+            putc(&mut g, b);
+        }
+    }
+}
+
+pub fn enabled() -> bool {
+    FB.lock().enabled
+}
+
+/// Перерисовать экран (например, после shell).
+pub fn clear() {
+    let mut g = FB.lock();
+    if g.enabled {
+        clear_fb(&g);
+        g.cx = 0;
+        g.cy = 0;
+    }
+}
