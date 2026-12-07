@@ -16,7 +16,7 @@ were read and the resources were registered; a full stack is marked separately.
 | GPI DMA | `qcom/dma.rs` | probe |
 | PHY (UFS/USB/DSI) | `qcom/phy.rs` | probe + power_on/off |
 | NVMEM qfprom | `qcom/nvmem.rs` | probe + fuse read |
-| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: ID0-ID2 feature decode, multiple SMMU instances, SMR/S2CR, all context banks, 32..48-bit 3/4-level LPAE stage-1 and stage-2 (4K/2M/1G mappings, block/table splitting), Normal/Device/read-only permissions, IOVA scan, TLB maintenance (ASID/IOVA/IPA/VMID), ATS1PR address translation, per-context and global fault IRQs with stall/resume, power control, domain API, DSI command buffer mapping; secure context banks are programmed only from secure EL3 |
+| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: ID0-ID2 feature decode, multiple SMMU instances, SMR/S2CR, all context banks, 32..48-bit 3/4-level LPAE stage-1 and stage-2 (4K/2M/1G mappings, block/table splitting), Normal/Device/read-only permissions, IOVA scan, TLB maintenance (ASID/IOVA/IPA/VMID), ATS1PR address translation, per-context and global fault IRQs with stall/resume, `qcom,actlr` SID-range hints, sACR cache-lock quirk, power control, domain API, DSI command buffer mapping; secure context banks are programmed only from secure EL3 |
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |

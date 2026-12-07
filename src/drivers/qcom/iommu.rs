@@ -50,6 +50,20 @@ pub struct Features {
     pub start_level: u8,
 }
 
+/// `qcom,actlr` rule: an SMR id/mask plus the ACTLR value for matching streams.
+#[derive(Clone, Copy)]
+pub struct ActlrRule {
+    pub id: u16,
+    pub mask: u16,
+    pub actlr: u32,
+}
+
+const EMPTY_ACTLR: ActlrRule = ActlrRule {
+    id: 0,
+    mask: 0,
+    actlr: 0,
+};
+
 #[derive(Clone, Copy)]
 pub struct Smmu {
     pub kind: SmmuKind,
@@ -64,11 +78,14 @@ pub struct Smmu {
     pub irqs: [u32; MAX_IRQS],
     pub num_irqs: u8,
     pub num_global_irqs: u8,
+    pub actlrs: [ActlrRule; MAX_ACTLR],
+    pub num_actlrs: u8,
     pub features: Features,
 }
 
 const MAX: usize = 8;
 const MAX_IRQS: usize = 80;
+const MAX_ACTLR: usize = 8;
 static SMMUS: SpinLock<[Option<Smmu>; MAX]> = SpinLock::new([None; MAX]);
 static MAP_LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -96,6 +113,7 @@ const GR1_CBA2R: usize = 0x800;
 
 // Context bank
 const CB_SCTLR: usize = 0x00;
+const CB_ACTLR: usize = 0x04;
 const CB_RESUME: usize = 0x08;
 const CB_TCR2: usize = 0x10;
 const CB_TTBR0: usize = 0x20;
@@ -123,6 +141,8 @@ const SCR0_GFRE: u32 = 1 << 1;
 const SCR0_GCFGFIE: u32 = 1 << 5;
 const SCR0_GCFGFRE: u32 = 1 << 4;
 const SCR0_CLIENTPD: u32 = 1 << 0;
+// MMU-500/qsmmu-v500 sACR bit that locks cache configuration.
+const SACR_MMU500_CACHE_LOCK: u32 = 1 << 26;
 
 // SMR/S2CR/CBAR
 const SMR_VALID: u32 = 1 << 31;
@@ -378,6 +398,22 @@ impl Smmu {
             .find(|&i| self.mmio.r32(GR0_SMR + i * 4) & SMR_VALID == 0)
     }
 
+    fn actlr_for(&self, sid: u32) -> Option<u32> {
+        for rule in self.actlrs.iter().take(self.num_actlrs as usize) {
+            let mask = rule.mask as u32;
+            if (sid & !mask) == (rule.id as u32 & !mask) {
+                return Some(rule.actlr);
+            }
+        }
+        None
+    }
+
+    fn apply_actlr(&self, cb: usize, sid: u32) {
+        if let Some(v) = self.actlr_for(sid) {
+            write32(self.cb_page(cb), CB_ACTLR, v);
+        }
+    }
+
     fn context_used(&self, cb: usize) -> bool {
         (0..self.features.num_smr).any(|i| {
             let s2cr = self.mmio.r32(GR0_S2CR + i * 4);
@@ -401,6 +437,20 @@ impl Smmu {
         self.mmio.w32(GR0_TLBIALLNSNH, 0);
         self.mmio.w32(GR0_TLBGSYNC, 0);
         self.wait_global_tlb();
+    }
+
+    /// Qualcomm quirk: the bootloader may leave the MMU-500 cache-lock bit set
+    /// in sACR. The non-secure copy can clear it only when the secure monitor
+    /// allows it; verify the readback instead of assuming success.
+    fn clear_cache_lock(&self) {
+        let v = self.mmio.r32(GR0_SACR);
+        if v & SACR_MMU500_CACHE_LOCK == 0 {
+            return;
+        }
+        self.mmio.w32(GR0_SACR, v & !SACR_MMU500_CACHE_LOCK);
+        if self.mmio.r32(GR0_SACR) & SACR_MMU500_CACHE_LOCK != 0 {
+            crate::kprintln!("iommu: {} sACR cache lock is secure-owned", self.node);
+        }
     }
 
     fn power_on(&self) {
@@ -1041,6 +1091,7 @@ pub fn attach_on(index: usize, sid: u32, asid: u16, secure: bool) -> Option<Cont
         (cb, pgd, true, smmu.features.ias, smmu.features.start_level)
     };
 
+    smmu.apply_actlr(cb, sid);
     let ctx = Context {
         smmu: index as u8,
         sid,
@@ -1364,6 +1415,11 @@ fn irq_at(p: &[u8], idx: usize) -> Option<u32> {
     Some(if t == 1 { 16 + n } else { 32 + n })
 }
 
+fn prop_u32_at(p: &[u8], idx: usize) -> Option<u32> {
+    let off = idx * 4;
+    Some(u32::from_be_bytes(p.get(off..off + 4)?.try_into().ok()?))
+}
+
 pub fn probe(fdt: &Fdt) -> usize {
     let mut found = [None; MAX];
     let mut n = 0usize;
@@ -1413,6 +1469,18 @@ pub fn probe(fdt: &Fdt) -> usize {
         let num_global =
             (node.prop_u32("#global-interrupts").unwrap_or(0) as usize).min(num_irqs);
 
+        let mut actlrs = [EMPTY_ACTLR; MAX_ACTLR];
+        let mut num_actlrs = 0usize;
+        if let Some(p) = node.prop("qcom,actlr") {
+            let count = (p.len() / 12).min(MAX_ACTLR);
+            for (i, rule) in actlrs.iter_mut().enumerate().take(count) {
+                rule.id = prop_u32_at(p, i * 3).unwrap_or(0) as u16;
+                rule.mask = prop_u32_at(p, i * 3 + 1).unwrap_or(0) as u16;
+                rule.actlr = prop_u32_at(p, i * 3 + 2).unwrap_or(0);
+            }
+            num_actlrs = count;
+        }
+
         let s = Smmu {
             kind,
             index: n,
@@ -1426,8 +1494,13 @@ pub fn probe(fdt: &Fdt) -> usize {
             irqs,
             num_irqs: num_irqs as u8,
             num_global_irqs: num_global as u8,
+            actlrs,
+            num_actlrs: num_actlrs as u8,
             features,
         };
+        if kind == SmmuKind::QsmmuV500 {
+            s.clear_cache_lock();
+        }
         if !skip_init {
             s.reset();
             s.power_on();
