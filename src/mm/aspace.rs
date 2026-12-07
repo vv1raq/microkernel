@@ -513,9 +513,7 @@ impl AddressSpace {
             mmu::tlb_flush_asid(self.asid);
         }
 
-        for i in 0..n {
-            self.vmas[i] = out[i];
-        }
+        self.vmas[..n].copy_from_slice(&out[..n]);
         self.nvma = n;
         Ok(())
     }

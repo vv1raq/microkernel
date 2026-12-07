@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain components
+        run: |
+          rustup show
+          rustup target add aarch64-unknown-none-softfloat
+          rustup component add clippy llvm-tools-preview
+      - name: Clippy (deny warnings)
+        run: cargo clippy --release -- -D warnings
+      - name: Build kernel and boot image
+        run: |
+          make build
+          truncate -s 4096 /tmp/ramdisk.img
+          make bootimg RAMDISK=/tmp/ramdisk.img BOOT_OUT=/tmp/boot.img
+          python3 tools/mkbootimg/unpack_bootimg.py --boot_img /tmp/boot.img --out /tmp/boot-out
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-bin
+          path: kernel.bin
+
+  qemu:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [el1, el2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and QEMU
+        run: |
+          rustup show
+          rustup target add aarch64-unknown-none-softfloat
+          rustup component add llvm-tools-preview
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm
+      - name: Build
+        run: make build
+      - name: Boot in QEMU (${{ matrix.mode }})
+        run: |
+          if [ "${{ matrix.mode }}" = "el2" ]; then
+            EXTRA="virtualization=on"
+          else
+            EXTRA=""
+          fi
+          timeout 60 qemu-system-aarch64 \
+            -machine virt,gic-version=3${EXTRA:+,$EXTRA} \
+            -cpu cortex-a72 -smp 8 -m 512M -kernel kernel.bin -nographic \
+            > serial.log 2>&1 || true
+          cat serial.log
+          grep -q "EL0 selftest PASSED" serial.log
+          ! grep -q "selftest FAILED" serial.log
+          ! grep -q "KERNEL EXCEPTION" serial.log

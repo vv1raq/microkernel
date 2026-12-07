@@ -86,7 +86,7 @@ const THREAD_INIT: Thread = Thread {
     name: [0; 16],
 };
 
-/// Вход в EL0 из подготовленного TrapFrame (asm в vectors.S).
+// Вход в EL0 из подготовленного TrapFrame (asm в vectors.S).
 extern "C" {
     fn user_enter();
 }

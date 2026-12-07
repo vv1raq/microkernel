@@ -97,9 +97,7 @@ pub extern "C" fn exception_dispatch(vector: u64, frame: &TrapFrame) -> ! {
 /// Backtrace по цепочке frame pointer; границы — загрузочный стек
 /// (в этапе 3 добавятся стеки потоков).
 pub fn backtrace(mut fp: u64, pc: Option<u64>) {
-    let (lo, hi) = unsafe {
-        (addr_of!(__boot_stack_bottom) as u64, addr_of!(__boot_stack_top) as u64)
-    };
+    let (lo, hi) = (addr_of!(__boot_stack_bottom) as u64, addr_of!(__boot_stack_top) as u64);
     emergency_println!("Backtrace:");
     if let Some(pc) = pc {
         emergency_println!("  #0  {:#018x}", pc);

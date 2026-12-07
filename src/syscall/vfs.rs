@@ -9,9 +9,7 @@
 use super::{abi, proc, SysResult};
 use crate::config::{self, MAX_FDS_PER_PROC, PAGE_SIZE};
 use crate::console;
-use crate::mm::aspace::{PROT_READ, PROT_WRITE};
 use crate::sync::SpinLock;
-use core::fmt;
 
 /// Файловые флаги (подмножество POSIX O_*).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,7 +240,7 @@ impl ConsoleFile {
             *g = Some(ConsoleFile);
         }
         // Ссылка на static — безопасно, так как мы никогда не двигаем значение.
-        unsafe { core::mem::transmute(&*g.as_ref().unwrap()) }
+        unsafe { core::mem::transmute(g.as_ref().unwrap()) }
     }
 }
 
@@ -298,7 +296,7 @@ impl NullFile {
         if g.is_none() {
             *g = Some(NullFile);
         }
-        unsafe { core::mem::transmute(&*g.as_ref().unwrap()) }
+        unsafe { core::mem::transmute(g.as_ref().unwrap()) }
     }
 }
 
@@ -331,7 +329,7 @@ impl ZeroFile {
         if g.is_none() {
             *g = Some(ZeroFile);
         }
-        unsafe { core::mem::transmute(&*g.as_ref().unwrap()) }
+        unsafe { core::mem::transmute(g.as_ref().unwrap()) }
     }
 }
 

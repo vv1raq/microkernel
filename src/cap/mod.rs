@@ -29,8 +29,6 @@ pub mod ops;
 pub mod rights;
 pub mod selftest;
 
-pub use cspace::{Cap, CSpace, Handle};
-pub use object::{Message, ObjRef, ObjType};
 pub use rights::Rights;
 
 use crate::mm::aspace::AspaceError;

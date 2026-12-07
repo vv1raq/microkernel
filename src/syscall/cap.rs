@@ -45,7 +45,7 @@ fn write_words(pid: u16, va: usize, n: usize, w: &[u64; config::IPC_MSG_WORDS]) 
     for i in 0..n {
         bytes[8 * i..8 * (i + 1)].copy_from_slice(&w[i].to_ne_bytes());
     }
-    proc::with_sys(pid, |p| p.write_user(va, &mut bytes[..8 * n]))?;
+    proc::with_sys(pid, |p| p.write_user(va, &bytes[..8 * n]))?;
     Ok(())
 }
 

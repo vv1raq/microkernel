@@ -1,5 +1,27 @@
 #![no_std]
 #![no_main]
+#![allow(dead_code)]
+// Стилевые Clippy-правила, которые мешают низкоуровневому коду (имена
+// регистров/констант, обходы таблиц, const-инициализаторы с Atomic):
+#![allow(
+    clippy::collapsible_if,
+    clippy::declare_interior_mutable_const,
+    clippy::explicit_auto_deref,
+    clippy::identity_op,
+    clippy::let_and_return,
+    clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
+    clippy::manual_memcpy,
+    clippy::manual_ok_err,
+    clippy::manual_range_contains,
+    clippy::module_inception,
+    clippy::needless_pass_by_ref_mut,
+    clippy::needless_range_loop,
+    clippy::precedence,
+    clippy::unnecessary_cast,
+    clippy::unnecessary_map_or,
+    clippy::upper_case_acronyms
+)]
 
 mod arch;
 mod cap;

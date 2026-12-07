@@ -202,7 +202,7 @@ extern "C" {
 /// Cortex-A78/A55 грязные строки от boot-CPU могут дать stale-инструкции.
 fn clean_secondary_region(stack: usize, stack_top: usize) {
     let start = secondary_entry as usize;
-    let end = unsafe { core::ptr::addr_of!(secondary_code_end) as usize };
+    let end = core::ptr::addr_of!(secondary_code_end) as usize;
     crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
     // Стек выделен и обнулён boot-CPU: его строки тоже нужно сбросить.
     crate::arch::aarch64::cache::clean_inval_dcache_range(stack, stack_top);

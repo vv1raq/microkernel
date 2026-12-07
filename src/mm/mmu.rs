@@ -42,6 +42,7 @@ pub const ATTR_KERNEL_RX: u64 = ATTR_IDX_NORMAL | AP_RO_EL1 | SH_INNER | AF | UX
 pub const ATTR_KERNEL_RO: u64 = ATTR_IDX_NORMAL | AP_RO_EL1 | SH_INNER | AF | PXN | UXN;
 pub const ATTR_DEVICE: u64 = ATTR_IDX_DEVICE | AP_RW_EL1 | SH_OUTER | AF | PXN | UXN;
 
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MapError {
     NoMemory,
@@ -70,7 +71,7 @@ fn sym(p: *const u8) -> usize {
 }
 
 pub fn kernel_image() -> Range {
-    unsafe { Range { start: sym(addr_of!(__kernel_start)), end: sym(addr_of!(__kernel_end)) } }
+    Range { start: sym(addr_of!(__kernel_start)), end: sym(addr_of!(__kernel_end)) }
 }
 
 pub fn kernel_l0() -> usize {
@@ -92,16 +93,14 @@ pub fn activate_ttbr0(value: u64) {
 }
 
 fn kernel_attrs_for(pa: usize) -> u64 {
-    unsafe {
-        let (ts, te) = (sym(addr_of!(__text_start)), sym(addr_of!(__text_end)));
-        let (rs, re) = (sym(addr_of!(__rodata_start)), sym(addr_of!(__rodata_end)));
-        if pa >= ts && pa < te {
-            ATTR_KERNEL_RX
-        } else if pa >= rs && pa < re {
-            ATTR_KERNEL_RO
-        } else {
-            ATTR_KERNEL_RW
-        }
+    let (ts, te) = (sym(addr_of!(__text_start)), sym(addr_of!(__text_end)));
+    let (rs, re) = (sym(addr_of!(__rodata_start)), sym(addr_of!(__rodata_end)));
+    if pa >= ts && pa < te {
+        ATTR_KERNEL_RX
+    } else if pa >= rs && pa < re {
+        ATTR_KERNEL_RO
+    } else {
+        ATTR_KERNEL_RW
     }
 }
 
@@ -333,7 +332,7 @@ pub fn enable_on_this_cpu(flush: bool) {
     let parange: u64;
     unsafe { asm!("mrs {}, id_aa64mmfr0_el1", out(reg) parange, options(nomem, nostack)) };
     let ips = (parange & 0xf).min(5);
-    let mair: u64 = 0x00 | (0xff << 8) | (0x44 << 16); // 0 Device-nGnRnE, 1 Normal WB, 2 Normal NC
+    let mair: u64 = (0xff << 8) | (0x44 << 16); // 0 Device-nGnRnE, 1 Normal WB, 2 Normal NC
     // T0SZ=16, IRGN0/ORGN0=WB WA, SH0=inner, TG0=4K, EPD1=1, TG1=4K, IPS
     let tcr: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 30) | (ips << 32);
     // M | SA | SA0 | C | I | WXN

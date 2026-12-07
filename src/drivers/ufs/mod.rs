@@ -42,7 +42,7 @@ impl Ufs {
         let u = Ufs { base: d.base, cap: 0, ver: 0 };
         let cap = u.r(CAP);
         let ver = u.r(VER);
-        let mut u = Ufs { base: d.base, cap, ver };
+        let u = Ufs { base: d.base, cap, ver };
         // Включить контроллер: HCE=1, дождаться, пока HCS не покажет ready.
         u.w(HCE, 1);
         for _ in 0..1_000_000 {

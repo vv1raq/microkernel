@@ -8,12 +8,13 @@
 //! Блокировки: PROC -> OBJECTS (ops) -> PMM. Под локом таблицы нельзя
 //! блокироваться, поэтому `futex_wait` берёт процесс только для перевода
 //! адреса, а затем ждёт уже без него.
+#![allow(clippy::needless_pass_by_ref_mut, clippy::unnecessary_mut_passed)]
 use super::{abi, errno_from_asp, errno_from_cap, SysResult};
 use crate::cap::cspace::{Cap, CSpace, Handle};
 use crate::cap::object::Message;
 use crate::cap::ops::{self, ShmMapping, Wait};
 use crate::cap::{CapError, Rights};
-use crate::config::{self, MAX_FDS_PER_PROC, PAGE_SIZE};
+use crate::config::{self, PAGE_SIZE};
 use crate::mm::aspace::{AddressSpace, AspaceError, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::mm::mmu;
 use crate::mm::range::align_up;
