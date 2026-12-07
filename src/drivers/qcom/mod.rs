@@ -7,6 +7,7 @@
 
 pub mod clock;
 pub mod dma;
+pub mod geni_bus;
 pub mod iommu;
 pub mod mailbox;
 pub mod nvmem;
@@ -15,6 +16,8 @@ pub mod pinctrl;
 pub mod regulator;
 pub mod remoteproc;
 pub mod reset;
+pub mod spmi;
+pub mod touch;
 
 use crate::fdt::Fdt;
 
@@ -34,5 +37,8 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += nvmem::probe(fdt);
     n += iommu::probe(fdt);
     n += remoteproc::probe(fdt);
+    n += spmi::probe(fdt);
+    n += geni_bus::probe(fdt);
+    n += touch::probe(fdt);
     n
 }
