@@ -9,12 +9,14 @@ pub mod audio;
 pub mod camera;
 pub mod clock;
 pub mod cpufreq;
+pub mod crypto;
 pub mod display;
 pub mod dma;
 pub mod geni_bus;
 pub mod gpu;
 pub mod idle;
 pub mod iommu;
+pub mod mmc;
 pub mod modem;
 pub mod mailbox;
 pub mod nvmem;
@@ -23,6 +25,7 @@ pub mod pinctrl;
 pub mod regulator;
 pub mod remoteproc;
 pub mod reset;
+pub mod sensors;
 pub mod spmi;
 pub mod thermal;
 pub mod touch;
@@ -60,5 +63,8 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += camera::probe(fdt);
     n += gpu::probe(fdt);
     n += modem::probe(fdt);
+    n += mmc::probe(fdt);
+    n += crypto::probe(fdt);
+    n += sensors::probe(fdt);
     n
 }

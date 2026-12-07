@@ -44,6 +44,10 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 - FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375, TX + RX by
   IRQ (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
 - Qualcomm APPS watchdog driver (disables or feeds `qcom,msm-watchdog`)
+- SM6375 platform bring-up: clock/reset/regulator/pinctrl/IPCC, SPMI/PMIC,
+  GENI I2C/SPI, UFS HCI/PHY, MDSS/DSI, DWC3 USB, TSENS, EPSS, MPM/PDC,
+  ICNSS, LPASS, camera, KGSL, MSS/IPA, SDHCI, crypto/RNG
+  (see [`docs/sm6375-drivers.md`](docs/sm6375-drivers.md))
 - FDT device/driver registry, virtio-mmio block device, EXT2-compatible filesystem
   and an EL0 shell (`ls`, `cat`, `write`, `rm`, `echo`)
 - PMM page refcounts and double-free detection, per-process quotas, priority
