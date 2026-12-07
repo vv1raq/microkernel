@@ -87,6 +87,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         drivers::block::use_ufs();
     }
     if drivers::block::present() {
+        drivers::block::select_rootfs(fdt.as_ref().and_then(|f| f.bootargs()));
         drivers::block::selftest();
     }
     fs::init();

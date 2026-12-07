@@ -365,8 +365,15 @@ impl Fs {
                     );
                 }
                 Ok(false) => {
-                    crate::kprintln!("ext2: no filesystem, formatting");
-                    self.format()?;
+                    if block::is_partition() {
+                        // Не форматируем выбранный GPT-раздел: это может быть
+                        // userdata с f2fs/ext4. Нужен явный EXT2-раздел.
+                        crate::kprintln!("ext2: selected partition has no EXT2 magic, not formatting");
+                        self.mounted = false;
+                    } else {
+                        crate::kprintln!("ext2: no filesystem, formatting");
+                        self.format()?;
+                    }
                 }
                 Err(e) => {
                     crate::kprintln!("ext2: mount failed (errno {}), not formatting", e);
