@@ -80,6 +80,19 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         kprintln!("platform: {} Qualcomm blocks initialized", nplat);
     }
     input::touch::init(fdt.as_ref());
+    if drivers::qcom::display::dispcc_present() {
+        let ok = drivers::qcom::display::power_on();
+        if let Some(p) = drivers::qcom::display::panel_info() {
+            kprintln!(
+                "display: {} {}x{} max-br {} power {}",
+                p.name,
+                p.width,
+                p.height,
+                p.max_brightness,
+                ok
+            );
+        }
+    }
     // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
     if let Some(f) = fdt.as_ref() {
         drivers::phy::qcom_ufs::probe(f);

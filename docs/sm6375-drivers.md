@@ -55,7 +55,9 @@ were read and the resources were registered; a full stack is marked separately.
    bootloader, otherwise a Goodix firmware update is needed. For sensors/PMIC —
    GPI DMA and real SPMI/RPMh transactions.
 3. **SPMI/RPMh transactions** — real regulators and PON.
-4. **MDSS clocks/regulators/SMMU + panel init** — display.
+4. **MDSS clocks/regulators/SMMU + panel init** — display. Power/clock/
+   GDSC/reset and panel AVDD are implemented; DSI host command transport,
+   panel on-sequence/DSC, SDE pipe and backlight DCS remain.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
 7. **SMMU mapping and interconnect** — DMA and performance.
