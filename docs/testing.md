@@ -1,0 +1,80 @@
+# Тестирование
+
+## Локальная сборка и QEMU
+
+```bash
+make build
+make run        # EL1, QEMU virt, 8 CPU, 512 MiB
+make run-el2    # EL2 (virtualization=on)
+```
+
+При старте ядро печатает версию, карту памяти, драйверы и запускает
+встроенные самотесты:
+
+* `mm`: PMM/refcount/double-free, >4 GiB, MMU-права, demand paging,
+  mprotect, квоты;
+* `sched`: таймер, SMP, приоритеты, block/wake, per-CPU тики;
+* `cap`: объекты, права, transfer/mint/revoke, port, notification;
+* `syscall`: shm, futex, VFS, процессы/потоки;
+* `EL0`: реальные пользовательские программы, page fault, сигналы.
+
+Успешный прогон заканчивается строками `... selftest PASSED`. Любой
+`selftest FAILED`, `KERNEL EXCEPTION` или `panic` — ошибка.
+
+## Диск и ФС
+
+```bash
+make run-disk QEMU_DISK=disk.img QEMU_DISK_SZ=16M
+```
+
+Первый запуск форматирует MKFS; повторный монтирует существующую ФС.
+`make run-disk` создаёт пустой образ при необходимости. Проверка через shell:
+
+```
+write hello.txt hello world
+cat hello.txt
+ls
+rm hello.txt
+```
+
+> При подаче ввода через pipe QEMU отдаёт строку целиком; PL011 FIFO может
+> переполниться. Для воспроизводимого теста отправляйте символы с задержкой
+> ~50–100 мс (интерактивный ввод с клавиатуры работает штатно).
+
+## Загрузочный образ SM6375
+
+```bash
+make unpack-boot STOCK_BOOT=stock-boot.img
+make bootimg STOCK_BOOT=stock-boot.img
+```
+
+`make bootimg` пересобирает ядро с `LOAD_BASE=0x80080000`, упаковывает
+`kernel.bin` и `stock-boot/ramdisk` в boot image header v3 и проверяется
+обратным `unpack_bootimg.py`. Переменные: `BOOT_OUT`, `BOOT_ARGS`,
+`BOOT_OS_VER`, `BOOT_PATCH`.
+
+## CI
+
+`.github/workflows/ci.yml` выполняет:
+
+* `cargo clippy --release -- -D warnings`;
+* `make build` и `make bootimg` с пустым ramdisk + проверку заголовка;
+* загрузку в QEMU EL1 и EL2, проверку `EL0 selftest PASSED`, отсутствия
+  `selftest FAILED` и `KERNEL EXCEPTION`.
+
+## Ручные проверки на железе
+
+1. UART: 115200 8N1, TX/RX/GND; в логе должно быть `UART RX ready`.
+2. Watchdog: устройство не должно ребутаться после `entering scheduler`;
+   ожидаемо `watchdog: APPS @ 0xf410000 disabled` (или `kept alive by kicks`).
+3. SMP: `SMP: 7 secondary CPUs online` и `threads ran on more than one CPU`.
+4. Память: `MMU enabled, PMM: ...`, отсутствие `KERNEL EXCEPTION` на MMU.
+5. Интерактивно: `help`, `ls`, `write`, `cat`, `rm`, `exit`.
+
+## Отладка
+
+* Нет вывода UART: проверить `LOAD_BASE`, `status` UART в DTB, распиновку.
+* Ребут: watchdog, неверный `LOAD_BASE`, потеря reserved-memory.
+* Паника на MMU: карта RAM/reserved-memory, лимиты `PMM_MAX_RANGES`/`FDT_MAX_REGIONS`.
+* Висит после `entering scheduler`: таймер/GIC (DTB `arm,gic-v3`,
+  `arm,armv8-timer`), `CNTFRQ_EL0`.

@@ -41,10 +41,17 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 - User-space drivers: `device_create`/`device_map` expose an MMIO window as a
   capability, and `irq_register`/`irq_wait`/`irq_unregister` route a hardware
   SPI to a blocking EL0 thread (kernel masks the IRQ on delivery)
-- FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375
-  (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
-- Built-in self-tests for memory, SMP scheduling, capabilities, IPC, syscalls
-  and EL0, run automatically at boot in QEMU
+- FDT-driven console: PL011 on QEMU, Qualcomm GENI UART on SM6375, TX + RX by
+  IRQ (bring-up notes in [`docs/sm6375.md`](docs/sm6375.md))
+- Qualcomm APPS watchdog driver (disables or feeds `qcom,msm-watchdog`)
+- FDT device/driver registry, virtio-mmio block device, simple MKFS filesystem
+  and an EL0 shell (`ls`, `cat`, `write`, `rm`, `echo`)
+- PMM page refcounts and double-free detection, per-process quotas, priority
+  aging, per-ASID page-table locks, PAN and kernel stack guard pages
+- Built-in self-tests for memory, SMP scheduling, capabilities, IPC, syscalls,
+  filesystem and EL0; CI runs Clippy and QEMU EL1/EL2
+- ABI: [`docs/abi.md`](docs/abi.md); architecture: [`docs/architecture.md`](docs/architecture.md);
+  testing: [`docs/testing.md`](docs/testing.md)
 
 ## Project structure
 
@@ -52,7 +59,7 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 .
 ├── .cargo/              # Cargo configuration for the bare-metal target
 ├── src/                 # Kernel source code
-├── docs/                # Platform bring-up notes (SM6375/veux)
+├── docs/                # ABI, architecture, testing and SM6375/veux notes
 ├── tools/               # Host-side helpers (AOSP mkbootimg, FDT dumper)
 ├── Cargo.toml           # Kernel manifest with release profile
 ├── Makefile             # Build, run, run-el2, clean targets
@@ -74,6 +81,8 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 make build      # build the kernel
 make run        # run in QEMU
 make run-el2    # run at EL2 (virtualization)
+make run-disk   # QEMU with a virtio-blk disk and MKFS
+make bootimg    # pack kernel.bin into an Android boot.img (SM6375)
 make clean      # clean build artifacts
 ```
 

@@ -14,7 +14,7 @@
 | Адрес входа ядра | `0x8008_0000` (принят) | Linux arm64 Image, `text_offset = 0x80000` |
 | GICD | `0x0f20_0000` + `0x1_0000` | `/soc/interrupt-controller@f200000` |
 | GICR | `0x0f24_0000` + `0x10_0000` | там же (`reg[1]`, 8 CPU) |
-| Generic timer IRQ | INTID 18 (PPI 2, NS physical) | `/soc/timer` (`arm,armv8-timer`) |
+| Generic timer IRQ | INTID 30 (PPI 14, NS physical) | `/soc/timer` (`arm,armv8-timer`) |
 | Timer memory | `0x0f42_0000` + `0x1000` | `/soc/timer@f420000` (`arm,armv7-timer-mem`) |
 | PSCI | `method = "smc"` | `/soc/psci` (`arm,psci-1.0`) |
 | CPU MPIDR | `0x000`, `0x100`, …, `0x700` | `/cpus/cpu@*` |
@@ -559,9 +559,10 @@ buildvariant=user
 
 - `/memory` в DTB имеет `reg = <0 0 0 0>`: размер RAM дописывает ABL при
   загрузке. База `0x8000_0000` видна по reserved-memory и mainline DTS.
-- Адрес входа ядра в boot header v3 не хранится; принят `0x8008_0000`
-  (Linux arm64 Image с `text_offset = 0x80000`). Если устройство не стартует,
-  проверить `0x8000_8000`.
+- Адрес входа ядра в boot header v3 не хранится; используется Linux arm64
+  Image header: `0x8000_0000 + text_offset(0x80000) = 0x8008_0000`.
+  `0x8000_8000` — ошибка от старого `kernel_offset` 0x8000; для этого образа
+  она не подходит.
 - `dtbo.img` накладывает оверлеи поверх базового DTB; UART-узлов в нём нет.
   Таблица отражает базовый DTB из `vendor_boot.img`.
 - `status = disabled` у узла не означает, что адрес недоступен физически:
