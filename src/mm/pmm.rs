@@ -1,10 +1,19 @@
 //! Физический аллокатор: bump + free list (односвязный, внутри свободных страниц).
-//! Страницы обнуляются при выделении. Двойное освобождение не детектируется.
+//! Страницы обнуляются при выделении.
+//!
+//! Для каждой физической страницы ведётся счётчик ссылок (`u8`). Это нужно
+//! для COW/fork и shared-страниц, а также позволяет обнаружить double-free:
+//! повторное освобождение не возвращает страницу в free list.
+//! Таблица refcount выделяется из PMM при инициализации (2 MiB на 8 GiB RAM).
 //! Работает и до включения MMU, и после (память ядра — identity).
 use super::range::{self, align_up, Range};
 use crate::config::{PAGE_SIZE, PMM_MAX_RANGES};
 use crate::sync::SpinLock;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Сколько double-free обнаружено (для самотестов/диагностики).
+static DOUBLE_FREES: AtomicU64 = AtomicU64::new(0);
 
 struct Pmm {
     ranges: [Range; PMM_MAX_RANGES],
@@ -17,7 +26,13 @@ struct Pmm {
     /// Исходные диапазоны RAM (для проверки, что PA принадлежит памяти).
     ram: [Range; PMM_MAX_RANGES],
     ram_n: usize,
+    /// Таблица refcount: индекс = (pa >> 12) - ref_first_page.
+    refs: *mut u8,
+    ref_first_page: usize,
+    ref_pages: usize,
 }
+
+unsafe impl Send for Pmm {}
 
 static PMM: SpinLock<Pmm> = SpinLock::new(Pmm {
     ranges: [Range { start: 0, end: 0 }; PMM_MAX_RANGES],
@@ -29,6 +44,9 @@ static PMM: SpinLock<Pmm> = SpinLock::new(Pmm {
     total_pages: 0,
     ram: [Range { start: 0, end: 0 }; PMM_MAX_RANGES],
     ram_n: 0,
+    refs: core::ptr::null_mut(),
+    ref_first_page: 0,
+    ref_pages: 0,
 });
 
 impl Pmm {
@@ -78,6 +96,25 @@ impl Pmm {
             }
         }
         None
+    }
+
+    #[inline]
+    fn ref_slot(&self, pa: usize) -> Option<*mut u8> {
+        if self.refs.is_null() || pa & (PAGE_SIZE - 1) != 0 {
+            return None;
+        }
+        let page = pa >> 12;
+        let idx = page.checked_sub(self.ref_first_page)?;
+        if idx >= self.ref_pages {
+            return None;
+        }
+        Some(unsafe { self.refs.add(idx) })
+    }
+
+    fn set_ref(&mut self, pa: usize, value: u8) {
+        if let Some(p) = self.ref_slot(pa) {
+            unsafe { write_volatile(p, value) };
+        }
     }
 
     fn bump_remaining_pages(&self) -> usize {
@@ -138,7 +175,43 @@ pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
         total += p.ranges[i].len() / PAGE_SIZE;
     }
     p.total_pages = total;
+
+    // Таблица refcount покрывает диапазон [min_page, max_page) физической RAM.
+    p.refs = core::ptr::null_mut();
+    p.ref_pages = 0;
+    p.ref_first_page = 0;
+    if p.ram_n > 0 {
+        let mut min = usize::MAX;
+        let mut max = 0usize;
+        for r in &p.ram[..p.ram_n] {
+            min = min.min(r.start >> 12);
+            max = max.max(r.end >> 12);
+        }
+        let span = max.saturating_sub(min);
+        // Разумный предел: 64M страниц (256 GiB физического адресного
+        // пространства) => 64 MiB refcount. Для SM6375 это << 1 MiB.
+        if span != 0 && span <= 64 * 1024 * 1024 {
+            let table_pages = (span + PAGE_SIZE - 1) / PAGE_SIZE;
+            if let Some(pa) = p.bump(table_pages, 1) {
+                unsafe { write_bytes(pa as *mut u8, 0, table_pages * PAGE_SIZE) };
+                p.refs = pa as *mut u8;
+                p.ref_first_page = min;
+                p.ref_pages = span;
+            }
+        }
+    }
     ok
+}
+
+/// Счётчик ссылок страницы (None — адрес вне RAM/таблицы).
+pub fn refcount(pa: usize) -> Option<u8> {
+    let p = PMM.lock();
+    p.ref_slot(pa).map(|s| unsafe { read_volatile(s) })
+}
+
+/// Число обнаруженных double-free.
+pub fn double_frees() -> u64 {
+    DOUBLE_FREES.load(Ordering::Relaxed)
 }
 
 fn zero(pa: usize, pages: usize) {
@@ -148,10 +221,12 @@ fn zero(pa: usize, pages: usize) {
 pub fn alloc_page() -> Option<usize> {
     let pa = {
         let mut p = PMM.lock();
-        match p.pop_free() {
+        let pa = match p.pop_free() {
             Some(pa) => pa,
             None => p.bump(1, 1)?,
-        }
+        };
+        p.set_ref(pa, 1);
+        pa
     };
     zero(pa, 1);
     Some(pa)
@@ -162,23 +237,57 @@ pub fn alloc_contiguous(n: usize, align_pages: usize) -> Option<usize> {
     if n == 0 || !align_pages.is_power_of_two() {
         return None;
     }
-    let pa = PMM.lock().bump(n, align_pages)?;
+    let pa = {
+        let mut p = PMM.lock();
+        let pa = p.bump(n, align_pages)?;
+        for i in 0..n {
+            p.set_ref(pa + i * PAGE_SIZE, 1);
+        }
+        pa
+    };
     zero(pa, n);
     Some(pa)
 }
 
-pub fn free_page(pa: usize) {
+/// Освободить одну страницу. Возвращает `false`, если это double-free
+/// (страница не попала в free list).
+pub fn free_page(pa: usize) -> bool {
     if pa == 0 || pa & (PAGE_SIZE - 1) != 0 {
-        return;
+        return false;
     }
-    PMM.lock().push_free(pa);
+    free_inner(pa, 1)
+}
+
+fn free_inner(pa: usize, n: usize) -> bool {
+    let mut p = PMM.lock();
+    let mut all_ok = true;
+    for i in 0..n {
+        let page = pa + i * PAGE_SIZE;
+        match p.ref_slot(page) {
+            Some(slot) => {
+                let r = unsafe { read_volatile(slot) };
+                if r == 0 {
+                    // Double-free или освобождение зарезервированной страницы.
+                    DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
+                    all_ok = false;
+                    continue;
+                }
+                unsafe { write_volatile(slot, r - 1) };
+                if r == 1 {
+                    p.push_free(page);
+                }
+            }
+            None => {
+                // Адрес вне RAM (например, MMIO) — игнорируем.
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
 }
 
 pub fn free_contiguous(pa: usize, n: usize) {
-    let mut p = PMM.lock();
-    for i in 0..n {
-        p.push_free(pa + i * PAGE_SIZE);
-    }
+    let _ = free_inner(pa, n);
 }
 
 /// (всего страниц под управлением PMM, свободных страниц)

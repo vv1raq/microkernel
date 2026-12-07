@@ -34,6 +34,20 @@ pub fn run() -> bool {
     let (_, free1) = pmm::stats();
     check!(ok, free0 == free1, "pmm: no leak after alloc/free");
 
+    // --- refcount + double-free ---
+    let d = pmm::alloc_page().unwrap_or(0);
+    check!(ok, pmm::refcount(d) == Some(1), "pmm: refcount=1 after alloc");
+    let before = pmm::double_frees();
+    check!(ok, pmm::free_page(d), "pmm: first free accepted");
+    check!(ok, pmm::refcount(d) == Some(0), "pmm: refcount=0 after free");
+    check!(
+        ok,
+        !pmm::free_page(d) && pmm::double_frees() == before + 1,
+        "pmm: double-free detected and rejected"
+    );
+    let (_, free2) = pmm::stats();
+    check!(ok, free2 == free1, "pmm: double-free did not corrupt free list");
+
     // --- >4 GiB: адресация и слияние диапазонов из DTB ---
     check!(
         ok,
