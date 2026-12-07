@@ -98,3 +98,52 @@ pub fn branch_enabled(kind: ClockKind, reg: usize) -> bool {
 
 pub const MAX_CONTROLLERS: usize = MAX_CTRL;
 pub const _: usize = config::MAX_DRIVERS; // driver bounds are used by the registry
+
+/// UFS GCC branch registers from gcc-holi.c.
+pub const UFS_GCC_BRANCHES: &[(usize, &str)] = &[
+    (0x8c000, "ufs_mem_clkref"),
+    (0x45098, "sys_noc_ufs_phy_axi"),
+    (0x45014, "ufs_phy_ahb"),
+    (0x45010, "ufs_phy_axi"),
+    (0x45044, "ufs_phy_ice_core"),
+    (0x45078, "ufs_phy_phy_aux"),
+    (0x45040, "ufs_phy_unipro_core"),
+    (0x4501c, "ufs_phy_rx_symbol_0"),
+    (0x45018, "ufs_phy_tx_symbol_0"),
+];
+
+/// Enable the UFS GCC branch clocks. RCG rates are normally left configured by
+/// the bootloader; this only gates the branches and reports their state.
+pub fn enable_ufs() -> bool {
+    let Some(c) = find(ClockKind::Gcc) else {
+        return false;
+    };
+    let mut ok = true;
+    for &(reg, _name) in UFS_GCC_BRANCHES {
+        c.mmio.set_bits(reg, 1);
+        if c.mmio.r32(reg) & 1 == 0 {
+            ok = false;
+        }
+    }
+    // UFS PHY GDSC: SW_COLLAPSE=0, poll PWR_ON (BIT(31)).
+    let gdsc = 0x145_8004usize;
+    if let Some(io) = crate::drivers::mmio::Mmio::map(gdsc, 0x1000) {
+        let v = io.r32(0);
+        io.w32(0, v & !1);
+        for _ in 0..10_000 {
+            if io.r32(0) & (1 << 31) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    ok
+}
+
+/// Deassert UFS PHY reset: GCC_UFS_PHY_BCR @ 0x45000, bit 0.
+pub fn ufs_reset_deassert() {
+    if let Some(c) = find(ClockKind::Gcc) {
+        c.mmio.w32(0x45000, 0);
+        unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+    }
+}

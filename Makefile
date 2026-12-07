@@ -24,11 +24,17 @@ BOOT_ARGS    ?=
 QEMU_DISK    ?= disk.img
 QEMU_DISK_SZ ?= 16M
 
+# --- EXT2 rootfs image ---
+ROOTFS_DIR    ?= rootfs
+ROOTFS_IMG    ?= rootfs.img
+ROOTFS_PART   ?= rootfs-part.img
+ROOTFS_MIB    ?= 256
+
 ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs
 
 build:
 	cargo build --release
@@ -65,6 +71,13 @@ bootimg:
 		--os_version $(BOOT_OS_VER) --os_patch_level $(BOOT_PATCH) \
 		--out $(BOOT_OUT)
 	@echo "bootimg: $(BOOT_OUT) ready (header v$(BOOT_HEADER), LOAD_BASE=$(SM6375_LOAD_BASE))"
+
+# Build a GPT image with an EXT2 partition named rootfs.
+rootfs:
+	sh tools/mkrootfs.sh $(ROOTFS_DIR) $(ROOTFS_IMG) $(ROOTFS_PART) $(ROOTFS_MIB)
+
+clean-rootfs:
+	rm -f $(ROOTFS_IMG) $(ROOTFS_PART)
 
 disk:
 	@if [ ! -f "$(QEMU_DISK)" ]; then \

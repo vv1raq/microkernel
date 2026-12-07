@@ -7,7 +7,7 @@ mod utp;
 
 use crate::drivers::mmio::Mmio;
 use crate::drivers::phy::qcom_ufs as ufs_phy;
-use crate::drivers::qcom::{pinctrl, regulator};
+use crate::drivers::qcom::{clock, pinctrl, regulator};
 use crate::sync::SpinLock;
 use core::ptr::read_volatile;
 
@@ -25,6 +25,9 @@ pub struct Ufs {
     pub ver: u32,
     pub hcs: u32,
     pub hci: utp::UfsHci,
+    pub ice: Option<Mmio>,
+    pub crypto_cap: u32,
+    pub cryptocap: u32,
 }
 
 static UFS: SpinLock<Option<Ufs>> = SpinLock::new(None);
@@ -45,6 +48,8 @@ impl Ufs {
         // l24 (vcc); reset GPIO 156 active low.
         let rails = ["pm6125_l7", "pm6125_l4", "pm6125_l11", "pm6125_l24"];
         let nrails = regulator::enable_rails(&rails);
+        let clocks_ok = clock::enable_ufs();
+        clock::ufs_reset_deassert();
         pinctrl::gpio_out(156, false);
         for _ in 0..10_000 {
             core::hint::spin_loop();
@@ -54,12 +59,16 @@ impl Ufs {
         let phy_ok = ufs_phy::calibrate(false, false);
         let hci = utp::init(d.base, d.size);
 
+        let ice = Mmio::map(0x0480_8000, 0x8000);
         let mut u = Ufs {
             mmio,
             cap,
             ver: mmio.r32(VER),
             hcs: mmio.r32(HCS),
             hci: hci?,
+            ice,
+            crypto_cap: mmio.r32(0x100),
+            cryptocap: mmio.r32(0x104),
         };
         // SCSI discovery.
         if let Ok(inq) = u.hci.inquiry() {
@@ -72,15 +81,23 @@ impl Ufs {
             u.hci.block_size = bs;
         }
         crate::kprintln!(
-            "ufs: {:#x} ver {:#x} cap {:#x} hcs {:#x} phy {} rails {} blocks {}",
+            "ufs: {:#x} ver {:#x} cap {:#x} hcs {:#x} phy {} rails {} clk {} blocks {}",
             d.base,
             u.ver,
             u.cap,
             u.hcs,
             phy_ok,
             nrails,
+            clocks_ok,
             u.hci.capacity_sectors()
         );
+        if u.ice.is_some() {
+            crate::kprintln!(
+                "ufs: ICE present, ccap {:#x} cryptocap {:#x}",
+                u.crypto_cap,
+                u.cryptocap
+            );
+        }
         Some(u)
     }
 
@@ -136,7 +153,8 @@ impl Ufs {
             self.hci.write10(blk, bs)?;
             done += take;
         }
-        Ok(())
+        // Make the write durable before returning to EXT2.
+        self.hci.flush()
     }
 }
 

@@ -1,0 +1,7 @@
+# Root filesystem skeleton
+#
+# `make rootfs` copies this directory into an EXT2 partition named `rootfs`
+# and wraps it into a GPT image for QEMU or manual flashing.
+#
+# Put real user-space binaries (for example /init) here once the ELF loader
+# and userland toolchain are available.

@@ -92,6 +92,31 @@ impl UfsHci {
         result == 0
     }
 
+    /// Reset the host controller and bring UTRL back up after a fatal error.
+    pub fn recover(&mut self) -> bool {
+        self.w(REG_HCE, 0);
+        for _ in 0..100_000 {
+            if self.r(REG_HCE) & 1 == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.w(REG_IS, 0xffff_ffff);
+        self.w(REG_UTRL_BASE_L, self.utrl as u32);
+        self.w(REG_UTRL_BASE_H, (self.utrl >> 32) as u32);
+        self.w(REG_UTRL_CLEAR, 1);
+        self.w(REG_UTRL_RUN_STOP, 1);
+        self.w(REG_HCE, 1);
+        let end = timer::counter() + timer::freq() / 1000 * 100;
+        while timer::counter() < end {
+            if self.r(REG_HCS) & HCS_READY == HCS_READY {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     fn setup(&mut self) -> bool {
         // Reset/disable controller.
         self.w(REG_HCE, 0);
@@ -173,6 +198,11 @@ impl UfsHci {
         let ocs = unsafe { core::ptr::read_unaligned((utrd as *const u32).add(2)) } & OCS_MASK;
         if ocs != OCS_SUCCESS {
             return Err("ufs: OCS error");
+        }
+        // Response UPIU is at ucd + 512; byte 5 is the SCSI response code.
+        let rsp = unsafe { core::ptr::read_unaligned((ucd + 512 + 5) as *const u8) };
+        if rsp != 0 {
+            return Err("ufs: SCSI response error");
         }
         Ok(())
     }
@@ -271,7 +301,19 @@ impl UfsHci {
         cdb[0] = 0x28;
         cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
         cdb[7..9].copy_from_slice(&blocks.to_be_bytes());
-        self.scsi(0, &cdb, 10, DATA_DEVICE_TO_HOST, len)
+        let mut last = "ufs: read failed";
+        for attempt in 0..3 {
+            match self.scsi(0, &cdb, 10, DATA_DEVICE_TO_HOST, len) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last = e;
+                    if attempt < 2 && !self.recover() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
     }
 
     pub fn write10(&mut self, lba: u64, len: usize) -> Result<(), &'static str> {
@@ -284,7 +326,26 @@ impl UfsHci {
         cdb[0] = 0x2a;
         cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
         cdb[7..9].copy_from_slice(&blocks.to_be_bytes());
-        self.scsi(0, &cdb, 10, DATA_HOST_TO_DEVICE, len)
+        let mut last = "ufs: write failed";
+        for attempt in 0..3 {
+            match self.scsi(0, &cdb, 10, DATA_HOST_TO_DEVICE, len) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last = e;
+                    if attempt < 2 && !self.recover() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// SCSI SYNCHRONIZE CACHE(10).
+    pub fn flush(&mut self) -> Result<(), &'static str> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x35;
+        self.scsi(0, &cdb, 10, 0, 0)
     }
 
     pub fn data_ptr(&self) -> usize {

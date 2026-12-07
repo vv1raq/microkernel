@@ -28,8 +28,8 @@ were read and the resources were registered; a full stack is marked separately.
 |---|---|---|
 | UART GENI | `drivers/uart/geni.rs` | TX/RX/IRQ |
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
-| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE, block backend for EXT2 |
-| GPT/rootfs | `drivers/block` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition |
+| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, GCC branch clocks/GDSC/reset, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE, retries/recovery, ICE capability probe, EXT2 block backend |
+| GPT/rootfs | `drivers/block`, `tools/mkrootfs.sh` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition, `make rootfs` image build |
 | Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (if present) |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
@@ -46,9 +46,10 @@ were read and the resources were registered; a full stack is marked separately.
 
 ## What is still needed for real hardware
 
-1. **Verify UFS on hardware**: the PHY/UIC followed the stock sequences, but a
-   real link startup is needed; after that the EXT2 rootfs already mounts as an
-   ordinary block device. If necessary — ICE/crypto.
+1. **Verify UFS on hardware**: the PHY/UIC follow the stock sequences, but the
+   real link startup/PHY PCS_READY must be checked; after that the EXT2 rootfs
+   mounts as an ordinary block device. ICE is detected, but key programming/TZ
+   integration is still required for encrypted partitions.
 2. **Verify the Goodix GT9896 on hardware**: the I2C FIFO, reset/power and reports
    are implemented; the firmware/config is usually already loaded by the
    bootloader, otherwise a Goodix firmware update is needed. For sensors/PMIC —

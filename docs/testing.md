@@ -59,6 +59,18 @@ qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -smp 8 \
 automatically uses `splash_region` from the DTB. If the image is offset,
 set the stride in bootargs: `fbcon=1080x2400-32@0x85200000,4352`.
 
+## Rootfs image for the device
+
+```bash
+make rootfs            # rootfs/ -> rootfs.img (GPT) + rootfs-part.img (EXT2)
+make rootfs ROOTFS_MIB=512 ROOTFS_DIR=rootfs
+```
+
+`rootfs.img` is a GPT disk with one partition named `rootfs`; `rootfs-part.img`
+is the raw EXT2 partition. For a phone, write the partition image to a
+dedicated `rootfs` partition with TWRP/`dd` after repartitioning, or adapt the
+GPT layout to your storage. The kernel selects it with `root=PARTLABEL=rootfs`.
+
 ## Rootfs on GPT/EXT2
 
 The kernel parses the GPT and selects the partition by bootarg:
