@@ -674,7 +674,7 @@ ts_pos:
     b.lt    fail
     // дать ребёнку поработать
     mov     x9, #8
-1:  mov     x8, #124                // SYS_YIELD
+1:  mov     x8, #71                 // SYS_YIELD
     svc     #0
     subs    x9, x9, #1
     b.ne    1b

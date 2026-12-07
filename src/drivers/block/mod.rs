@@ -74,14 +74,36 @@ pub fn write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
 /// Не сравнивает содержимое (диск может быть пустым).
 pub fn selftest() -> bool {
     let mut buf = [0u8; SECTOR_SIZE];
-    match read(0, &mut buf) {
-        Ok(()) => {
-            crate::kprintln!("block selftest: read sector 0 ok ({} bytes)", buf.len());
-            true
-        }
-        Err(e) => {
-            crate::kprintln!("block selftest: FAILED ({})", e);
-            false
-        }
+    if let Err(e) = read(0, &mut buf) {
+        crate::kprintln!("block selftest: FAILED read ({})", e);
+        return false;
+    }
+    // Проверка записи на последнем секторе: сохранить, записать метку,
+    // прочитать обратно, восстановить.
+    let cap = capacity_sectors();
+    if cap == 0 {
+        return false;
+    }
+    let lba = cap - 1;
+    let mut original = [0u8; SECTOR_SIZE];
+    if read(lba, &mut original).is_err() {
+        crate::kprintln!("block selftest: FAILED read last sector");
+        return false;
+    }
+    let mut probe = [0u8; SECTOR_SIZE];
+    probe[..8].copy_from_slice(b"MKBTEST!");
+    if let Err(e) = write(lba, &probe) {
+        crate::kprintln!("block selftest: FAILED write ({})", e);
+        return false;
+    }
+    let mut back = [0u8; SECTOR_SIZE];
+    let ok = read(lba, &mut back).is_ok() && &back[..8] == b"MKBTEST!";
+    let _ = write(lba, &original);
+    if ok {
+        crate::kprintln!("block selftest: read/write ok ({} MiB)", cap * SECTOR_SIZE as u64 >> 20);
+        true
+    } else {
+        crate::kprintln!("block selftest: FAILED write verification");
+        false
     }
 }
