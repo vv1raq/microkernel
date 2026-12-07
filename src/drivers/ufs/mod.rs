@@ -6,7 +6,8 @@
 //! rootfs. Код специально отделён от virtio-blk, чтобы интерфейс BlockDevice
 //! добавить без изменения VFS/EXT2.
 use crate::drivers::mmio::Mmio;
-use crate::drivers::qcom::{phy, regulator};
+use crate::drivers::phy::qcom_ufs as ufs_phy;
+use crate::drivers::qcom::{pinctrl, phy, regulator};
 use core::ptr::read_volatile;
 
 // HCI-регистры.
@@ -40,11 +41,21 @@ impl Ufs {
         }
         let mmio = Mmio::map(d.base, d.size)?;
 
-        // Питание и PHY. Имена rails зависят от платы; включаем только те,
-        // которые реально описаны в FDT.
-        let rails = ["vcc", "vccq", "vccq2", "vdda-phy", "vdda-pll"];
-        let _ = regulator::enable_rails(&rails);
-        let phy_ok = phy::power_on(phy::PhyKind::Ufs);
+        // Реальные rails veux: pm6125_l7 (vdda-phy), l4 (vdda-pll),
+        // l11 (vccq2), l24 (vcc). PMIC backend пока software, но имена
+        // подтверждают наличие узлов в DTB.
+        let rails = ["pm6125_l7", "pm6125_l4", "pm6125_l11", "pm6125_l24"];
+        let nrails = regulator::enable_rails(&rails);
+        // Reset GPIO 156 (active low): импульс low->high.
+        pinctrl::gpio_out(156, false);
+        for _ in 0..10_000 {
+            core::hint::spin_loop();
+        }
+        pinctrl::gpio_out(156, true);
+        let phy_ok = ufs_phy::calibrate(false, false) || phy::power_on(phy::PhyKind::Ufs);
+        if nrails != 0 {
+            crate::kprintln!("ufs: {} rails enabled (software), phy {}", nrails, phy_ok);
+        }
 
         // Включить контроллер и дождаться готовности.
         mmio.w32(HCE, 1);

@@ -2,6 +2,7 @@ pub mod block;
 pub mod gic;
 pub mod irq_route;
 pub mod mmio;
+pub mod phy;
 pub mod qcom;
 pub mod registry;
 pub mod timer;

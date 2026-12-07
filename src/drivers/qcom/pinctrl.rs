@@ -66,3 +66,37 @@ pub fn raw_write(off: usize, v: u32) {
 pub fn raw_read(off: usize) -> u32 {
     first().map_or(0, |c| c.mmio.r32(off))
 }
+
+/// Qualcomm TLMM: один GPIO занимает 0x1000, `GPIO_IN_OUT` = +0x4
+/// (bit0 — value, bit1 — output enable).
+pub fn gpio_out(pin: u32, value: bool) {
+    if let Some(c) = first() {
+        let off = pin as usize * 0x1000 + 0x4;
+        let mut v = c.mmio.r32(off);
+        v |= 1 << 1;
+        if value {
+            v |= 1;
+        } else {
+            v &= !1;
+        }
+        c.mmio.w32(off, v);
+        unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+    }
+}
+
+pub fn gpio_in(pin: u32) -> Option<bool> {
+    first().map(|c| c.mmio.r32(pin as usize * 0x1000 + 0x4) & 1 != 0)
+}
+
+pub fn gpio_set_direction(pin: u32, output: bool) {
+    if let Some(c) = first() {
+        let off = pin as usize * 0x1000 + 0x4;
+        let mut v = c.mmio.r32(off);
+        if output {
+            v |= 1 << 1;
+        } else {
+            v &= !(1 << 1);
+        }
+        c.mmio.w32(off, v);
+    }
+}
