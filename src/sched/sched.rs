@@ -50,6 +50,10 @@ pub struct Thread {
     /// Процесс убит: поток должен завершиться при первой возможности.
     kill_pending: bool,
     kill_code: i64,
+    /// Тиков в состоянии Ready без процессора (aging).
+    age: u8,
+    /// Приоритет поднят именно aging'ом (сбрасывается при запуске).
+    aged_boost: bool,
     pub name: [u8; 16],
 }
 
@@ -72,6 +76,8 @@ const THREAD_INIT: Thread = Thread {
     exit_code: 0,
     kill_pending: false,
     kill_code: 0,
+    age: 0,
+    aged_boost: false,
     name: [0; 16],
 };
 
@@ -116,6 +122,7 @@ fn enqueue(s: &mut Sched, tid: usize) {
     s.tail[p] = t;
     s.threads[tid].queued = true;
     s.threads[tid].state = State::Ready;
+    s.threads[tid].age = 0;
 }
 
 fn remove(s: &mut Sched, tid: usize) {
@@ -334,6 +341,13 @@ fn switch_locked(after: State) {
     s.threads[prev].after = after;
     s.threads[next].state = State::Running;
     s.threads[next].quantum = config::SCHED_QUANTUM_TICKS;
+    s.threads[next].age = 0;
+    if s.threads[next].aged_boost {
+        // Aging дал временный приоритет; после получения CPU возвращаем
+        // базовый, чтобы inheritance/boost semantics не ломались.
+        s.threads[next].prio = s.threads[next].base_prio;
+        s.threads[next].aged_boost = false;
+    }
     cpu.current = next;
     cpu.prev = prev;
     // Адресное пространство следующего потока. Ядро (identity) и стеки
@@ -511,6 +525,7 @@ pub fn tick() {
     exit_if_killed();
     smp::raw_lock();
     let cpu = smp::this();
+    cpu.ticks.fetch_add(1, Ordering::Relaxed);
     let s = sc();
     let mut woke = false;
     if cpu.id == smp::boot_cpu() {
@@ -529,8 +544,32 @@ pub fn tick() {
             }
         }
     }
+    // Aging: потоки, долго стоящие в Ready, получают +1 приоритет.
+    let mut boost = [0u16; config::MAX_THREADS];
+    let mut nboost = 0usize;
+    for i in config::MAX_CPUS..config::MAX_THREADS {
+        let t = &mut s.threads[i];
+        if t.state == State::Ready && t.queued {
+            t.age = t.age.saturating_add(1);
+            if t.age >= config::SCHED_AGING_TICKS
+                && (t.prio as usize) + 1 < config::PRIORITY_LEVELS
+                && !t.aged_boost
+            {
+                boost[nboost] = i as u16;
+                nboost += 1;
+            }
+        }
+    }
+    for k in 0..nboost {
+        let i = boost[k] as usize;
+        remove(s, i);
+        s.threads[i].prio = s.threads[i].prio.saturating_add(1);
+        s.threads[i].aged_boost = true;
+        enqueue(s, i);
+    }
+
     let cur = cpu.current;
-    let mut need = false;
+    let mut need = nboost != 0;
     if !s.threads[cur].idle {
         let t = &mut s.threads[cur];
         if t.quantum > 0 {
@@ -594,6 +633,7 @@ pub fn boost(tid: Tid, prio: u8) {
         let q = s.threads[tid].queued;
         remove(s, tid);
         s.threads[tid].prio = prio;
+        s.threads[tid].aged_boost = false;
         if q {
             enqueue(s, tid);
         }
@@ -610,6 +650,7 @@ pub fn unboost(tid: Tid) {
         let q = s.threads[tid].queued;
         remove(s, tid);
         s.threads[tid].prio = s.threads[tid].base_prio;
+        s.threads[tid].aged_boost = false;
         if q {
             enqueue(s, tid);
         }

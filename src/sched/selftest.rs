@@ -82,6 +82,14 @@ pub extern "C" fn ktest_main(_: usize) {
     if online > 1 {
         check!(ok, mask.count_ones() > 1, "threads ran on more than one CPU (SMP)");
     }
+    // Per-CPU время: каждый online CPU должен обработать хотя бы один тик.
+    let mut per_cpu = true;
+    for i in 0..smp::cpu_count() {
+        if smp::cpu_state(i).online.load(Ordering::Acquire) && smp::cpu_ticks(i) == 0 {
+            per_cpu = false;
+        }
+    }
+    check!(ok, per_cpu, "per-CPU tick accounting");
 
     // block / wake / наследование приоритета
     match sched::spawn("blocker", blocker, 0, 2) {

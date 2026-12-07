@@ -43,6 +43,9 @@ pub const SCHED_HZ: u32 = 100;
 pub const SCHED_QUANTUM_TICKS: u32 = 5;
 pub const PRIORITY_LEVELS: usize = 8;
 pub const DEFAULT_PRIORITY: u8 = 3;
+/// Через сколько тиков ожидания в очереди поднять приоритет на 1
+/// (защита от голодания на нижних приоритетах).
+pub const SCHED_AGING_TICKS: u8 = 50;
 
 // ---- Процессы и объекты (этап 4) ----
 pub const MAX_PROCESSES: usize = 64;

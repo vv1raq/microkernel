@@ -22,6 +22,8 @@ pub struct PerCpu {
     /// Поток, с которого только что переключились (стадия 2 переключения).
     pub prev: usize,
     pub online: AtomicBool,
+    /// Тики, обработанные этим CPU (per-CPU время).
+    pub ticks: AtomicU64,
 }
 
 struct CpuCell(UnsafeCell<PerCpu>);
@@ -34,6 +36,7 @@ const CPU_INIT: CpuCell = CpuCell(UnsafeCell::new(PerCpu {
     idle: NO_THREAD,
     prev: NO_THREAD,
     online: AtomicBool::new(false),
+    ticks: AtomicU64::new(0),
 }));
 static CPUS: [CpuCell; config::MAX_CPUS] = [CPU_INIT; config::MAX_CPUS];
 static MPIDRS: [AtomicU64; config::MAX_CPUS] = [const { AtomicU64::new(0) }; config::MAX_CPUS];
@@ -88,6 +91,14 @@ pub fn online_count() -> usize {
 
 pub fn cpu_mpidr(id: usize) -> u64 {
     MPIDRS[id].load(Ordering::Relaxed)
+}
+
+/// Тики, обработанные CPU `id` (диагностика/самотесты).
+pub fn cpu_ticks(id: usize) -> u64 {
+    if id >= config::MAX_CPUS {
+        return 0;
+    }
+    unsafe { &*CPUS[id].0.get() }.ticks.load(Ordering::Relaxed)
 }
 
 pub fn cpu_state(id: usize) -> &'static mut PerCpu {
