@@ -36,6 +36,12 @@ pub const BACKTRACE_MAX_DEPTH: usize = 24;
 pub const BOOT_SELFTEST_EXCEPTION: bool = false;
 /// Запускать EL0-shell после самотестов.
 pub const BOOT_SHELL: bool = true;
+/// Включить PAN (Privileged Access Never), если CPU его поддерживает.
+/// Ядро работает с пользовательской памятью через физические адреса, поэтому
+/// PAN не мешает copy_to/from_user, но блокирует случайный доступ к EL0-VA.
+pub const HARDEN_PAN: bool = true;
+/// Guard-страница под каждым стеком потока ядра (1 страница на поток).
+pub const HARDEN_STACK_GUARD: bool = true;
 
 // ---- Планировщик (этап 3) ----
 pub const SCHED_HZ: u32 = 100;

@@ -37,6 +37,9 @@ pub struct Thread {
     ctx: Context,
     stack: usize,
     stack_pages: usize,
+    /// Начало выделенного диапазона (может включать guard-страницу).
+    stack_alloc: usize,
+    stack_alloc_pages: usize,
     next: u16,
     prev: u16,
     queued: bool,
@@ -66,6 +69,8 @@ const THREAD_INIT: Thread = Thread {
     ctx: Context::ZERO,
     stack: 0,
     stack_pages: 0,
+    stack_alloc: 0,
+    stack_alloc_pages: 0,
     next: NONE,
     prev: NONE,
     queued: false,
@@ -173,6 +178,8 @@ pub fn init_cpu_idle(cpu: usize, stack_base: usize) {
     t.idle = true;
     t.stack = stack_base;
     t.stack_pages = if stack_base != 0 { config::KERNEL_STACK_SIZE / PAGE_SIZE } else { 0 };
+    t.stack_alloc = 0;
+    t.stack_alloc_pages = 0;
     set_name(t, "idle");
     let c = smp::this();
     c.current = cpu;
@@ -181,20 +188,57 @@ pub fn init_cpu_idle(cpu: usize, stack_base: usize) {
     smp::unlock_irq(d);
 }
 
+/// Выделить стек потока. При HARDEN_STACK_GUARD под стеком есть страница,
+/// снятая из kernel identity mapping: переполнение упирается в fault.
+fn alloc_stack(pages: usize) -> Option<(usize, usize, usize)> {
+    let extra = if config::HARDEN_STACK_GUARD { 1 } else { 0 };
+    let total = pages + extra;
+    let raw = pmm::alloc_contiguous(total, 1)?;
+    if extra != 0 {
+        if mmu::guard_kernel_page(raw).is_err() {
+            // Не оставляем наполовину настроенный стек: без guard всё равно
+            // безопаснее продолжить, чем потерять страницы.
+            pmm::free_contiguous(raw, total);
+            return None;
+        }
+    }
+    Some((raw + extra * PAGE_SIZE, raw, total))
+}
+
+fn free_stack(t: &mut Thread) {
+    if t.stack_alloc != 0 && t.stack_alloc_pages != 0 {
+        free_stack_parts(t.stack, t.stack_alloc, t.stack_alloc_pages);
+        t.stack_alloc = 0;
+        t.stack_alloc_pages = 0;
+    } else if t.stack != 0 && !t.idle {
+        pmm::free_contiguous(t.stack, t.stack_pages);
+    }
+    t.stack = 0;
+}
+
+fn free_stack_parts(stack: usize, alloc: usize, alloc_pages: usize) {
+    if stack != alloc {
+        // Вернуть guard-странице identity mapping, иначе PMM позже отдаст
+        // её процессу, а ядро не сможет обратиться к ней по PA.
+        let _ = mmu::unguard_kernel_page(alloc);
+    }
+    pmm::free_contiguous(alloc, alloc_pages);
+}
+
 /// Создать поток ядра. Возвращает его Tid.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize, prio: u8) -> Option<Tid> {
     if prio as usize >= PRIO {
         return None;
     }
     let pages = config::KERNEL_STACK_SIZE / PAGE_SIZE;
-    let stack = pmm::alloc_contiguous(pages, 1)?;
+    let (stack, alloc, alloc_pages) = alloc_stack(pages)?;
     let d = smp::lock_irq();
     let s = sc();
     let slot = (config::MAX_CPUS..config::MAX_THREADS).find(|&i| s.threads[i].state == State::Free);
     match slot {
         None => {
             smp::unlock_irq(d);
-            pmm::free_contiguous(stack, pages);
+            free_stack_parts(stack, alloc, alloc_pages);
             None
         }
         Some(i) => {
@@ -205,6 +249,8 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize, prio: u8) -> O
             t.quantum = config::SCHED_QUANTUM_TICKS;
             t.stack = stack;
             t.stack_pages = pages;
+            t.stack_alloc = alloc;
+            t.stack_alloc_pages = alloc_pages;
             t.ctx = Context::new(entry as usize, arg, stack + config::KERNEL_STACK_SIZE);
             set_name(t, name);
             enqueue(s, i);
@@ -226,7 +272,7 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
         return None;
     }
     let pages = config::KERNEL_STACK_SIZE / PAGE_SIZE;
-    let stack = pmm::alloc_contiguous(pages, 1)?;
+    let (stack, alloc, alloc_pages) = alloc_stack(pages)?;
     // Кадр кладём с 16-байтным выравниванием; restore_regs ожидает 304 байта.
     let frame_addr = (stack + config::KERNEL_STACK_SIZE - size_of::<TrapFrame>()) & !0xf;
     let frame = frame_addr as *mut TrapFrame;
@@ -247,7 +293,7 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
     match slot {
         None => {
             smp::unlock_irq(d);
-            pmm::free_contiguous(stack, pages);
+            free_stack_parts(stack, alloc, alloc_pages);
             None
         }
         Some(i) => {
@@ -258,6 +304,8 @@ pub fn create_user_thread(entry: usize, user_sp: usize, arg: u64, prio: u8, ttbr
             t.quantum = config::SCHED_QUANTUM_TICKS;
             t.stack = stack;
             t.stack_pages = pages;
+            t.stack_alloc = alloc;
+            t.stack_alloc_pages = alloc_pages;
             t.ttbr0 = ttbr0;
             t.ctx = Context::new(user_enter as usize, frame_addr, frame_addr);
             set_name(t, "user");
@@ -292,9 +340,7 @@ pub fn cancel_unstarted(tid: Tid) {
     let s = sc();
     let t = &mut s.threads[tid];
     if t.state == State::Ready && !t.queued {
-        if t.stack != 0 {
-            pmm::free_contiguous(t.stack, t.stack_pages);
-        }
+        free_stack(t);
         *t = THREAD_INIT;
     }
     smp::unlock_irq(d);
@@ -384,9 +430,8 @@ fn finish_switch() {
                 // мы уже на другом стеке — стек зомби можно вернуть
                 let t = &mut s.threads[p];
                 t.state = State::Zombie;
-                if t.stack != 0 && !t.idle {
-                    pmm::free_contiguous(t.stack, t.stack_pages);
-                    t.stack = 0;
+                if !t.idle {
+                    free_stack(t);
                 }
             }
             _ => {}

@@ -225,16 +225,21 @@ pub fn bring_up_secondaries() -> usize {
         if id == me {
             continue;
         }
-        let stack = match pmm::alloc_contiguous(pages, 1) {
+        let extra = if config::HARDEN_STACK_GUARD { 1 } else { 0 };
+        let raw = match pmm::alloc_contiguous(pages + extra, 1) {
             Some(s) => s,
             None => break,
         };
+        let stack = raw + extra * config::PAGE_SIZE;
+        if extra != 0 {
+            let _ = mmu::guard_kernel_page(raw);
+        }
         let info = unsafe { &mut (*BOOT_INFO.0.get())[id] };
         info.stack_top = (stack + config::KERNEL_STACK_SIZE) as u64;
         info.cpu = id as u64;
         let addr = info as *const SecondaryBoot as usize;
         // вторичное ядро читает структуру и код с выключенными кэшами
-        clean_secondary_region(stack, stack + config::KERNEL_STACK_SIZE);
+        clean_secondary_region(raw, stack + config::KERNEL_STACK_SIZE);
         crate::arch::aarch64::cache::clean_inval_dcache_range(addr, addr + core::mem::size_of::<SecondaryBoot>());
         let rc = psci_call(PSCI_CPU_ON_64, cpu_mpidr(id), secondary_entry as usize as u64, addr as u64);
         if rc != 0 {

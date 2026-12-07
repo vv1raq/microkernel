@@ -57,6 +57,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     fs::init();
     fs::selftest();
 
+    if mm::mmu::pan_enabled() {
+        kprintln!("hardening: PAN enabled");
+    }
     // Watchdog APPS на реальном SM6375 перезагружает устройство, если его не
     // отключить/не кормить. На QEMU virt узла нет — вызов безопасен.
     drivers::watchdog::qcom::init(fdt.as_ref());

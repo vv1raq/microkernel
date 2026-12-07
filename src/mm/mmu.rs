@@ -337,7 +337,16 @@ pub fn enable_on_this_cpu(flush: bool) {
     // T0SZ=16, IRGN0/ORGN0=WB WA, SH0=inner, TG0=4K, EPD1=1, TG1=4K, IPS
     let tcr: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 30) | (ips << 32);
     // M | SA | SA0 | C | I | WXN
-    let sctlr_set: u64 = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 2) | (1 << 12) | (1 << 19);
+    let mut sctlr_set: u64 = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 2) | (1 << 12) | (1 << 19);
+    if config::HARDEN_PAN {
+        // ID_AA64MMFR1_EL1.PAN[23:20] != 0 => FEAT_PAN. SPAN=1 заставляет
+        // аппаратуру выставлять PSTATE.PAN при входе в EL1 из EL0.
+        let mmfr1: u64;
+        unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack)) };
+        if (mmfr1 >> 20) & 0xf != 0 {
+            sctlr_set |= 1 << 23; // SCTLR_EL1.SPAN
+        }
+    }
     unsafe {
         asm!(
             "msr mair_el1, {mair}",
@@ -364,10 +373,69 @@ pub fn enable_on_this_cpu(flush: bool) {
     }
 }
 
+/// Сделать физическую страницу недоступной в kernel identity mapping —
+/// guard-страница под стеком потока. При необходимости разбивает 2 MiB блок
+/// на таблицу 4 KiB страниц. Сама страница остаётся выделенной PMM (иначе
+/// она могла бы быть отдана процессу и снова замаплена по этому VA).
+pub fn guard_kernel_page(pa: usize) -> Result<(), MapError> {
+    if pa & (PAGE_SIZE - 1) != 0 {
+        return Err(MapError::Misaligned);
+    }
+    let _g = PT_LOCK.lock();
+    let l0 = kernel_l0();
+    let l1 = next_table(l0 as *mut u64, idx(pa, 0), false)?;
+    let l2 = next_table(l1, idx(pa, 1), false)?;
+    let i2 = idx(pa, 2);
+    let e2 = rd(l2, i2);
+    let l3 = if e2 & 3 == 3 {
+        (e2 & ADDR_MASK) as *mut u64
+    } else if e2 & 3 == 1 {
+        // Разбить 2 MiB блок на 512 страниц.
+        let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
+        let base = (e2 & ADDR_MASK) as usize;
+        for k in 0..512 {
+            wr(table, k, ((base + k * PAGE_SIZE) as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
+        }
+        wr(l2, i2, table as u64 | PTE_TABLE);
+        dsb_ishst();
+        table
+    } else {
+        return Err(MapError::NotMapped);
+    };
+    let i3 = idx(pa, 3);
+    wr(l3, i3, 0);
+    dsb_ishst();
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+    Ok(())
+}
+
+/// Восстановить identity mapping guard-страницы перед возвратом её в PMM.
+pub fn unguard_kernel_page(pa: usize) -> Result<(), MapError> {
+    if pa & (PAGE_SIZE - 1) != 0 {
+        return Err(MapError::Misaligned);
+    }
+    let _g = PT_LOCK.lock();
+    let l0 = kernel_l0();
+    let l1 = next_table(l0 as *mut u64, idx(pa, 0), false)?;
+    let l2 = next_table(l1, idx(pa, 1), false)?;
+    let l3 = next_table(l2, idx(pa, 2), false)?;
+    wr(l3, idx(pa, 3), (pa as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
+    dsb_ishst();
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+    Ok(())
+}
+
 pub fn is_enabled() -> bool {
     let s: u64;
     unsafe { asm!("mrs {}, sctlr_el1", out(reg) s, options(nomem, nostack)) };
     s & 1 != 0
+}
+
+/// Включён ли SPAN (PSTATE.PAN выставляется на входе в EL1).
+pub fn pan_enabled() -> bool {
+    let s: u64;
+    unsafe { asm!("mrs {}, sctlr_el1", out(reg) s, options(nomem, nostack)) };
+    s & (1 << 23) != 0
 }
 
 /// Дамп обхода таблиц для VA (используется обработчиком исключений).
