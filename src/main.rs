@@ -92,6 +92,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
                 ok
             );
         }
+        if let Some((pa, iova)) = drivers::qcom::display::alloc_cmd_buffer() {
+            kprintln!("display: DSI cmd buffer pa {:#x} iova {:#x}", pa, iova);
+        }
     }
     // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
     if let Some(f) = fdt.as_ref() {

@@ -16,7 +16,7 @@ were read and the resources were registered; a full stack is marked separately.
 | GPI DMA | `qcom/dma.rs` | probe |
 | PHY (UFS/USB/DSI) | `qcom/phy.rs` | probe + power_on/off |
 | NVMEM qfprom | `qcom/nvmem.rs` | probe + fuse read |
-| SMMU/IOMMU | `qcom/iommu.rs` | probe IDR0/IDR1 |
+| SMMU/IOMMU | `qcom/iommu.rs` | qsmmu-v500 probe, SID 0x820 context lookup, 3-level LPAE mapping of a 4 KiB DSI command buffer, TLB invalidate |
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |
@@ -56,9 +56,9 @@ were read and the resources were registered; a full stack is marked separately.
    GPI DMA and real SPMI/RPMh transactions.
 3. **SPMI/RPMh transactions** — real regulators and PON.
 4. **MDSS clocks/regulators/SMMU + panel init** — display. Power/clock/
-   GDSC/reset, panel AVDD and panel on/off-sequence parsing are implemented;
-   DSI host command transport/SMMU, DSI PHY PLL/timing, SDE pipe and backlight
-   DCS remain.
+   GDSC/reset, panel AVDD, panel on/off-sequence parsing and SMMU mapping of a
+   DSI command buffer are implemented; DSI host command transport, DSI PHY
+   PLL/timing, SDE pipe and backlight DCS remain.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
 7. **SMMU mapping and interconnect** — DMA and performance.

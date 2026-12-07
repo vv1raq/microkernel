@@ -5,8 +5,9 @@
 //! enables the dispcc branches/GDSC/reset and panel AVDD, and reports the MDSS
 //! and DSI PHY revisions. A full modeset/SDE pipe is still a separate port.
 use crate::drivers::mmio::Mmio;
-use crate::drivers::qcom::pinctrl;
+use crate::drivers::qcom::{iommu, pinctrl};
 use crate::fdt::Fdt;
+use crate::mm::pmm;
 use crate::sync::SpinLock;
 
 #[derive(Clone, Copy)]
@@ -93,6 +94,7 @@ static PANEL: SpinLock<Option<&'static str>> = SpinLock::new(None);
 static PANEL_INFO: SpinLock<Option<PanelInfo>> = SpinLock::new(None);
 static DISPCC: SpinLock<Option<Mmio>> = SpinLock::new(None);
 static POWERED: SpinLock<bool> = SpinLock::new(false);
+static CMD_BUFFER: SpinLock<Option<(usize, usize)>> = SpinLock::new(None);
 
 /// Parse the Android/techpack panel command blob:
 /// `[dtype, last, vc, ack, wait_lo, wait_hi, len, payload...]`.
@@ -303,6 +305,29 @@ pub fn power_on() -> bool {
 
 pub fn powered() -> bool {
     *POWERED.lock()
+}
+
+/// Allocate the 4 KiB DSI command buffer and map it into the display SMMU.
+/// Returns `(physical, IOVA)`. The buffer is not used by the DSI host yet.
+pub fn alloc_cmd_buffer() -> Option<(usize, usize)> {
+    if let Some(v) = *CMD_BUFFER.lock() {
+        return Some(v);
+    }
+    let pa = pmm::alloc_page()?;
+    let iova = match iommu::map_display_buffer(pa) {
+        Some(v) => v,
+        None => {
+            crate::kprintln!("display: command buffer SMMU mapping unavailable");
+            pmm::free_page(pa);
+            return None;
+        }
+    };
+    *CMD_BUFFER.lock() = Some((pa, iova));
+    Some((pa, iova))
+}
+
+pub fn cmd_buffer() -> Option<(usize, usize)> {
+    *CMD_BUFFER.lock()
 }
 
 pub fn panel_info() -> Option<PanelInfo> {
