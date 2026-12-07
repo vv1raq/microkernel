@@ -6,9 +6,14 @@
 //! GENI, USB, MDSS и т.д.
 
 pub mod clock;
+pub mod dma;
+pub mod iommu;
 pub mod mailbox;
+pub mod nvmem;
+pub mod phy;
 pub mod pinctrl;
 pub mod regulator;
+pub mod remoteproc;
 pub mod reset;
 
 use crate::fdt::Fdt;
@@ -24,5 +29,10 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += regulator::probe(fdt);
     n += pinctrl::probe(fdt);
     n += mailbox::probe(fdt);
+    n += dma::probe(fdt);
+    n += phy::probe(fdt);
+    n += nvmem::probe(fdt);
+    n += iommu::probe(fdt);
+    n += remoteproc::probe(fdt);
     n
 }
