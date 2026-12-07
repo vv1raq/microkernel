@@ -15,6 +15,9 @@ pub struct DisplayBlock {
     pub name: &'static str,
     pub mmio: Mmio,
     pub kind: DisplayKind,
+    /// Additional `reg` regions: DSI `disp_cc_base`/`mdp_intf_base`, PHY
+    /// `pll_base`/`gdsc_base`/`dyn_refresh_base`.
+    pub extra: [Option<Mmio>; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +55,43 @@ pub struct PanelCmd {
     pub wait_ms: u16,
     pub off: u16,
     pub len: u16,
+}
+
+#[derive(Clone, Copy)]
+pub struct PanelTiming {
+    pub width: u32,
+    pub height: u32,
+    pub h_front_porch: u32,
+    pub h_back_porch: u32,
+    pub h_pulse_width: u32,
+    pub h_sync_skew: u32,
+    pub v_front_porch: u32,
+    pub v_back_porch: u32,
+    pub v_pulse_width: u32,
+    pub fps: u32,
+    pub bpp: u32,
+    pub lanes: u8,
+    pub phy_timing: [u8; 16],
+    pub phy_timing_len: u8,
+}
+
+impl PanelTiming {
+    const EMPTY: Self = Self {
+        width: 0,
+        height: 0,
+        h_front_porch: 0,
+        h_back_porch: 0,
+        h_pulse_width: 0,
+        h_sync_skew: 0,
+        v_front_porch: 0,
+        v_back_porch: 0,
+        v_pulse_width: 0,
+        fps: 0,
+        bpp: 0,
+        lanes: 0,
+        phy_timing: [0; 16],
+        phy_timing_len: 0,
+    };
 }
 
 const MAX_CMDS: usize = 128;
@@ -92,9 +132,11 @@ static BLOCKS: SpinLock<[Option<DisplayBlock>; MAX]> = SpinLock::new([None; MAX]
 static FB: SpinLock<Option<Framebuffer>> = SpinLock::new(None);
 static PANEL: SpinLock<Option<&'static str>> = SpinLock::new(None);
 static PANEL_INFO: SpinLock<Option<PanelInfo>> = SpinLock::new(None);
+static PANEL_TIMING: SpinLock<Option<PanelTiming>> = SpinLock::new(None);
 static DISPCC: SpinLock<Option<Mmio>> = SpinLock::new(None);
 static POWERED: SpinLock<bool> = SpinLock::new(false);
 static CMD_BUFFER: SpinLock<Option<(usize, usize)>> = SpinLock::new(None);
+static BL_INVERTED: SpinLock<bool> = SpinLock::new(false);
 
 /// Parse the Android/techpack panel command blob:
 /// `[dtype, last, vc, ack, wait_lo, wait_hi, len, payload...]`.
@@ -154,6 +196,8 @@ pub fn probe(fdt: &Fdt) -> usize {
     let mut n = 0usize;
     let mut panel = None;
     let mut pinfo = PanelInfo { width: 0, height: 0, max_brightness: 0, name: "" };
+    let mut timing = PanelTiming::EMPTY;
+    let mut timing_found = false;
     let mut dispcc = None;
     fdt.walk(|node| {
         if node.has_compatible("qcom,blair-dispcc") {
@@ -163,15 +207,56 @@ pub fn probe(fdt: &Fdt) -> usize {
         }
         if let Some(w) = node.prop_u32("qcom,mdss-dsi-panel-width") {
             pinfo.width = w;
-        }
-        if let Some(h) = node.prop_u32("qcom,mdss-dsi-panel-height") {
-            pinfo.height = h;
+            if !timing_found {
+                timing.width = w;
+                timing.height = node.prop_u32("qcom,mdss-dsi-panel-height").unwrap_or(0);
+                timing.h_front_porch =
+                    node.prop_u32("qcom,mdss-dsi-h-front-porch").unwrap_or(0);
+                timing.h_back_porch = node.prop_u32("qcom,mdss-dsi-h-back-porch").unwrap_or(0);
+                timing.h_pulse_width =
+                    node.prop_u32("qcom,mdss-dsi-h-pulse-width").unwrap_or(0);
+                timing.h_sync_skew = node.prop_u32("qcom,mdss-dsi-h-sync-skew").unwrap_or(0);
+                timing.v_front_porch =
+                    node.prop_u32("qcom,mdss-dsi-v-front-porch").unwrap_or(0);
+                timing.v_back_porch = node.prop_u32("qcom,mdss-dsi-v-back-porch").unwrap_or(0);
+                timing.v_pulse_width =
+                    node.prop_u32("qcom,mdss-dsi-v-pulse-width").unwrap_or(0);
+                timing.fps = node.prop_u32("qcom,mdss-dsi-panel-framerate").unwrap_or(0);
+                timing.bpp = node.prop_u32("qcom,mdss-dsi-bpp").unwrap_or(24);
+                for lane in 0..4 {
+                    let name = match lane {
+                        0 => "qcom,mdss-dsi-lane-0-state",
+                        1 => "qcom,mdss-dsi-lane-1-state",
+                        2 => "qcom,mdss-dsi-lane-2-state",
+                        _ => "qcom,mdss-dsi-lane-3-state",
+                    };
+                    if node.prop(name).is_some() {
+                        timing.lanes += 1;
+                    }
+                }
+                if let Some(p) = node.prop("qcom,mdss-dsi-panel-phy-timings") {
+                    let n = p.len().min(timing.phy_timing.len());
+                    timing.phy_timing[..n].copy_from_slice(&p[..n]);
+                    timing.phy_timing_len = n as u8;
+                }
+                timing_found = true;
+            }
+        } else if pinfo.height == 0 {
+            if let Some(h) = node.prop_u32("qcom,mdss-dsi-panel-height") {
+                pinfo.height = h;
+            }
         }
         if let Some(b) = node.prop_u32("qcom,mdss-brightness-max-level") {
             pinfo.max_brightness = b;
         }
+        if node.prop("qcom,mdss-dsi-bl-inverted-dbv").is_some() {
+            *BL_INVERTED.lock() = true;
+        }
         if node.prop("qcom,mdss-dsi-panel-name").is_some() {
             pinfo.name = node.name;
+            if pinfo.height == 0 {
+                pinfo.height = node.prop_u32("qcom,mdss-dsi-panel-height").unwrap_or(0);
+            }
         }
         // simple-framebuffer (if present in DT/bootloader)
         if node.has_compatible("simple-framebuffer") {
@@ -197,7 +282,10 @@ pub fn probe(fdt: &Fdt) -> usize {
             DisplayKind::Mdss
         } else if node.has_compatible("qcom,dsi-ctrl-hw-v2.4") {
             DisplayKind::DsiCtrl
-        } else if node.has_compatible("qcom,dsi-phy-v4.1") {
+        } else if node.has_compatible("qcom,dsi-phy-v3.0")
+            || node.has_compatible("qcom,dsi-phy-v4.0")
+            || node.has_compatible("qcom,dsi-phy-v4.1")
+        {
             DisplayKind::DsiPhy
         } else if node.has_compatible("qcom,mdss-dsi-panel") || node.parent == "dsi_panel" {
             DisplayKind::Panel
@@ -209,7 +297,18 @@ pub fn probe(fdt: &Fdt) -> usize {
                 if kind == DisplayKind::Panel {
                     panel = Some(node.name);
                 }
-                blocks[n] = Some(DisplayBlock { name: node.name, mmio, kind });
+                let mut extra = [None; 3];
+                for (i, slot) in extra.iter_mut().enumerate() {
+                    if let Some((b, s)) = node.reg(i + 1) {
+                        *slot = Mmio::map(b as usize, s as usize);
+                    }
+                }
+                blocks[n] = Some(DisplayBlock {
+                    name: node.name,
+                    mmio,
+                    kind,
+                    extra,
+                });
                 n += 1;
             }
         }
@@ -221,8 +320,25 @@ pub fn probe(fdt: &Fdt) -> usize {
     *BLOCKS.lock() = blocks;
     *PANEL.lock() = panel;
     *PANEL_INFO.lock() = Some(pinfo);
+    *PANEL_TIMING.lock() = if timing_found { Some(timing) } else { None };
     *DISPCC.lock() = dispcc;
     parse_panel_sequences(fdt);
+    if let Some(t) = *PANEL_TIMING.lock() {
+        crate::kprintln!(
+            "display: timing {}x{} {} Hz {} bpp {} lanes hfp {} hbp {} hpw {} vfp {} vbp {} vpw {}",
+            t.width,
+            t.height,
+            t.fps,
+            t.bpp,
+            t.lanes,
+            t.h_front_porch,
+            t.h_back_porch,
+            t.h_pulse_width,
+            t.v_front_porch,
+            t.v_back_porch,
+            t.v_pulse_width
+        );
+    }
     let (on_n, on_bytes) = {
         let s = ON_SEQ.lock();
         (s.n, s.total)
@@ -256,9 +372,25 @@ pub fn panel_on_command(index: usize) -> Option<PanelCmd> {
     Some(s.cmds[index])
 }
 
-pub fn panel_on_payload(cmd: &PanelCmd) -> [u8; 64] {
-    let mut out = [0u8; 64];
+pub fn panel_on_payload(cmd: &PanelCmd) -> [u8; 256] {
+    let mut out = [0u8; 256];
     let s = ON_SEQ.lock();
+    let n = (cmd.len as usize).min(out.len());
+    out[..n].copy_from_slice(&s.buf[cmd.off as usize..cmd.off as usize + n]);
+    out
+}
+
+pub fn panel_off_command(index: usize) -> Option<PanelCmd> {
+    let s = OFF_SEQ.lock();
+    if index >= s.n {
+        return None;
+    }
+    Some(s.cmds[index])
+}
+
+pub fn panel_off_payload(cmd: &PanelCmd) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let s = OFF_SEQ.lock();
     let n = (cmd.len as usize).min(out.len());
     out[..n].copy_from_slice(&s.buf[cmd.off as usize..cmd.off as usize + n]);
     out
@@ -332,6 +464,37 @@ pub fn cmd_buffer() -> Option<(usize, usize)> {
 
 pub fn panel_info() -> Option<PanelInfo> {
     *PANEL_INFO.lock()
+}
+
+pub fn panel_timing() -> Option<PanelTiming> {
+    *PANEL_TIMING.lock()
+}
+
+/// `qcom,mdss-dsi-bl-inverted-dbv`: the DCS brightness value is byte-swapped.
+pub fn bl_inverted() -> bool {
+    *BL_INVERTED.lock()
+}
+
+fn block(kind: DisplayKind) -> Option<DisplayBlock> {
+    BLOCKS
+        .lock()
+        .iter()
+        .flatten()
+        .copied()
+        .find(|b| b.kind == kind)
+}
+
+pub fn dsi_ctrl_block() -> Option<DisplayBlock> {
+    block(DisplayKind::DsiCtrl)
+}
+
+pub fn dsi_phy_block() -> Option<DisplayBlock> {
+    block(DisplayKind::DsiPhy)
+}
+
+/// PLL register window from the PHY node (`reg-names = "pll_base"`).
+pub fn dsi_phy_pll() -> Option<Mmio> {
+    block(DisplayKind::DsiPhy)?.extra[0]
 }
 
 pub fn dispcc_present() -> bool {

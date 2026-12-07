@@ -42,6 +42,12 @@ pub const FB_DEFAULT_WIDTH: u32 = 1080;
 pub const FB_DEFAULT_HEIGHT: u32 = 2400;
 pub const FB_DEFAULT_BPP: u32 = 32;
 pub const BOOT_FB_CONSOLE: bool = true;
+/// DSI diagnostics/sequencing over the bootloader-initialized link.
+/// `BOOT_DSI_READ_POWER` sends one DCS 0x0A read; `BOOT_DSI_PANEL_SEQUENCE`
+/// re-sends the full parsed panel on-sequence (experimental: it can disturb a
+/// live bootloader splash, so both default to off).
+pub const BOOT_DSI_READ_POWER: bool = false;
+pub const BOOT_DSI_PANEL_SEQUENCE: bool = false;
 /// Enable PAN (Privileged Access Never) if the CPU supports it.
 /// The kernel accesses user memory via physical addresses, so
 /// PAN does not get in the way of copy_to/from_user, but it blocks stray access to EL0-VA.

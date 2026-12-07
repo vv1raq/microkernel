@@ -30,7 +30,7 @@ were read and the resources were registered; a full stack is marked separately.
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
 | UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, GCC branch clocks/GDSC/reset, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE, retries/recovery, ICE capability probe, EXT2 block backend |
 | GPT/rootfs | `drivers/block`, `tools/mkrootfs.sh` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition, `make rootfs` image build |
-| Display MDSS/DSI/panel | `qcom/display.rs` | dispcc branches/GDSC/reset, panel AVDD/info, MDSS/DSI revisions, parsed panel on/off command sequences; command send/SDE modeset still blocked on DSI host+SMMU |
+| Display MDSS/DSI/panel | `qcom/display.rs`, `qcom/dsi.rs` | dispcc branches/GDSC/reset, panel AVDD, panel timing/info and on/off sequences, DSI v2.4 host + PHY v3.0 registration, MIPI packet builder, embedded command DMA over the SMMU-mapped buffer with FIFO fallback, DCS read; PHY/PLL re-init and SDE modeset remain |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
 | EPSS cpufreq | `qcom/cpufreq.rs` | probe |
@@ -60,8 +60,12 @@ were read and the resources were registered; a full stack is marked separately.
    SMMUv2/qsmmu-v500 core (stage-1/2, 32..48-bit, ATS, fault IRQs, multiple
    instances) with DSI command-buffer mapping are implemented. Secure SMMU
    contexts can only be programmed from secure EL3/TZ, not from non-secure
-   EL1. DSI host command transport, DSI PHY PLL/timing, SDE pipe and backlight
-   DCS remain.
+   EL1. DSI command transport is implemented: it builds MSM MIPI packets,
+   uses the SMMU-mapped command buffer for embedded DMA (FIFO fallback), and
+   can send the parsed on/off sequences or a DCS 0x0A read behind
+   `config::BOOT_DSI_PANEL_SEQUENCE` / `BOOT_DSI_READ_POWER`. The PHY v3.0
+   and 10nm PLL are still left as the bootloader programmed them; full
+   PLL/timing re-init, SDE pipe and backlight DCS remain.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
 7. **Interconnect path votes** — DMA and performance; SMMU mapping, ATS and

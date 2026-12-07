@@ -95,6 +95,29 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         if let Some((pa, iova)) = drivers::qcom::display::alloc_cmd_buffer() {
             kprintln!("display: DSI cmd buffer pa {:#x} iova {:#x}", pa, iova);
         }
+        if let Some(rev) = drivers::qcom::display::dsi_phy_revision() {
+            kprintln!("display: DSI PHY revision {:#x}", rev);
+        }
+        drivers::qcom::dsi::log_status();
+        if config::BOOT_DSI_READ_POWER {
+            match drivers::qcom::dsi::panel_power_mode() {
+                Some(v) => kprintln!("dsi: panel power mode {:#x}", v),
+                None => kprintln!("dsi: panel did not answer DCS read"),
+            }
+        }
+        if config::BOOT_DSI_PANEL_SEQUENCE {
+            let total = drivers::qcom::display::panel_on_commands();
+            let sent = drivers::qcom::dsi::send_panel_on();
+            kprintln!("dsi: panel on-sequence {}/{} commands sent", sent, total);
+            if sent != 0 {
+                let level = drivers::qcom::display::panel_info()
+                    .map(|p| p.max_brightness / 2)
+                    .unwrap_or(1023)
+                    .max(1);
+                let bl = drivers::qcom::dsi::set_brightness(level);
+                kprintln!("dsi: backlight {} set {}", level, bl);
+            }
+        }
     }
     // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
     if let Some(f) = fdt.as_ref() {
@@ -125,6 +148,11 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         kprintln!("iommu: LPAE walker selftest PASSED");
     } else {
         panic!("iommu LPAE selftest failed");
+    }
+    if drivers::qcom::dsi::selftest() {
+        kprintln!("dsi: MIPI packet builder selftest PASSED");
+    } else {
+        panic!("dsi packet builder selftest failed");
     }
 
     if config::BOOT_SELFTEST_EXCEPTION {

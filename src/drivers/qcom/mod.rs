@@ -11,6 +11,7 @@ pub mod clock;
 pub mod cpufreq;
 pub mod crypto;
 pub mod display;
+pub mod dsi;
 pub mod dma;
 pub mod geni_bus;
 pub mod geni_i2c;
