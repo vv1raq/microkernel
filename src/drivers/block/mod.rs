@@ -20,6 +20,8 @@ pub trait BlockDevice {
 
 static DEV: SpinLock<Option<virtio_blk::VirtioBlk>> = SpinLock::new(None);
 static INITED: SpinLock<bool> = SpinLock::new(false);
+/// UFS выбран как backend (реальный SM6375).
+static USE_UFS: SpinLock<bool> = SpinLock::new(false);
 
 /// Найти virtio-mmio block device в реестре и инициализировать его.
 /// Вызывается после `mm::init`: MMIO маппится здесь.
@@ -52,20 +54,41 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     false
 }
 
+/// Выбрать UFS как блочное устройство (после `ufs::init`).
+pub fn use_ufs() {
+    if crate::drivers::ufs::present() {
+        *USE_UFS.lock() = true;
+        crate::kprintln!(
+            "block: using UFS ({} sectors)",
+            crate::drivers::ufs::capacity_sectors()
+        );
+    }
+}
+
 pub fn present() -> bool {
-    DEV.lock().is_some()
+    *USE_UFS.lock() || DEV.lock().is_some()
 }
 
 pub fn capacity_sectors() -> u64 {
-    DEV.lock().as_ref().map_or(0, |d| d.capacity_sectors())
+    if *USE_UFS.lock() {
+        crate::drivers::ufs::capacity_sectors()
+    } else {
+        DEV.lock().as_ref().map_or(0, |d| d.capacity_sectors())
+    }
 }
 
 pub fn read(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    if *USE_UFS.lock() {
+        return crate::drivers::ufs::read_sectors(lba, buf);
+    }
     let mut g = DEV.lock();
     g.as_mut().ok_or("no block device")?.read_sectors(lba, buf)
 }
 
 pub fn write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+    if *USE_UFS.lock() {
+        return crate::drivers::ufs::write_sectors(lba, buf);
+    }
     let mut g = DEV.lock();
     g.as_mut().ok_or("no block device")?.write_sectors(lba, buf)
 }

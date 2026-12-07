@@ -28,7 +28,7 @@
 |---|---|---|
 | UART GENI | `drivers/uart/geni.rs` | TX/RX/IRQ |
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
-| UFS HCI/PHY | `drivers/ufs` | probe, HCE, PHY/rails; нет UIC/SCSI |
+| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE, block backend для EXT2 |
 | Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (если есть) |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; нет gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
@@ -45,7 +45,9 @@
 
 ## Что ещё нужно для реального устройства
 
-1. **UFS UIC/UniPro + descriptors + SCSI/block** — rootfs.
+1. **Проверить UFS на железе**: PHY/UIC прошли по stock-последовательностям, но
+   нужен реальный link startup; затем EXT2-rootfs уже монтируется как обычный
+   block device. При необходимости — ICE/crypto.
 2. **GENI I2C transfer + GPI DMA** — тачскрин, датчики, PMIC.
 3. **SPMI/RPMh транзакции** — реальные регуляторы и PON.
 4. **MDSS clocks/regulators/SMMU + panel init** — дисплей.

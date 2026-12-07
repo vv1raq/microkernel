@@ -82,10 +82,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     if let Some(f) = fdt.as_ref() {
         drivers::phy::qcom_ufs::probe(f);
     }
-    if drivers::block::init(fdt.as_ref()) {
+    let _ = drivers::block::init(fdt.as_ref());
+    if drivers::ufs::init() {
+        drivers::block::use_ufs();
+    }
+    if drivers::block::present() {
         drivers::block::selftest();
     }
-    drivers::ufs::init();
     fs::init();
     fs::selftest();
 
