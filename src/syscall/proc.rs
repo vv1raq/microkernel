@@ -906,6 +906,9 @@ pub fn bind(tid: usize, pid: u16) -> SysResult<()> {
             }
         }
         let p = t.procs[pid as usize].as_mut().ok_or(abi::ESRCH)?;
+        if p.refs as usize >= config::MAX_THREADS_PER_PROC {
+            return Err(abi::EAGAIN);
+        }
         p.refs += 1;
         BIND[tid].store(pid, Ordering::Release);
         Ok(p.ttbr0())

@@ -48,6 +48,9 @@ pub const DEFAULT_PRIORITY: u8 = 3;
 pub const MAX_PROCESSES: usize = 64;
 pub const MAX_THREADS: usize = 128;
 pub const MAX_CAPS_PER_PROC: usize = 64;
+/// Квоты на процесс: один процесс не должен выесть всю RAM/таблицу потоков.
+pub const MAX_PAGES_PER_PROC: usize = 4096; // 16 MiB
+pub const MAX_THREADS_PER_PROC: usize = 16;
 pub const MAX_MAPPINGS_PER_PROC: usize = 32;
 pub const MAX_KERNEL_OBJECTS: usize = 512;
 pub const MAX_ENDPOINTS: usize = 64;

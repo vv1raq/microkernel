@@ -110,6 +110,21 @@ pub fn run() -> bool {
             drop(a);
         }
     }
+    // --- квота страниц на процесс ---
+    if let Ok(mut q) = AddressSpace::new() {
+        q.set_page_quota(1);
+        let qbase = config::USER_VA_BASE + 0x30_0000;
+        let _ = q.map_anon(qbase, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+        let first = q.handle_fault(qbase, true, false).is_ok();
+        let second = q.handle_fault(qbase + PAGE_SIZE, true, false).is_ok();
+        check!(
+            ok,
+            first && !second && q.pages_used() == 1,
+            "per-process page quota enforced"
+        );
+        drop(q);
+    }
+
     let (_, free2) = pmm::stats();
     check!(ok, free0 == free2, "aspace destroy frees all pages (no leak)");
 

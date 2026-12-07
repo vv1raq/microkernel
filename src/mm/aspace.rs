@@ -113,6 +113,9 @@ pub struct AddressSpace {
     asid: u16,
     vmas: [Vma; config::MAX_MAPPINGS_PER_PROC],
     nvma: usize,
+    /// Сколько анонимных страниц реально отображено (quota).
+    pages: usize,
+    page_limit: usize,
 }
 
 impl AddressSpace {
@@ -149,7 +152,18 @@ impl AddressSpace {
             asid,
             vmas: [Vma { start: 0, end: 0, prot: 0, kind: Kind::Anon }; config::MAX_MAPPINGS_PER_PROC],
             nvma: 0,
+            pages: 0,
+            page_limit: config::MAX_PAGES_PER_PROC,
         })
+    }
+
+    /// Установить лимит физических страниц (для квот/тестов).
+    pub fn set_page_quota(&mut self, limit: usize) {
+        self.page_limit = limit;
+    }
+
+    pub fn pages_used(&self) -> usize {
+        self.pages
     }
 
     pub fn asid(&self) -> u16 {
@@ -296,6 +310,7 @@ impl AddressSpace {
                 if let Some(d) = mmu::unmap_page(self.l0, a) {
                     if d & SW_OWNED != 0 {
                         pmm::free_page((d & ADDR_MASK) as usize);
+                        self.pages = self.pages.saturating_sub(1);
                     }
                 }
                 a += PAGE_SIZE;
@@ -307,6 +322,9 @@ impl AddressSpace {
     }
 
     fn demand_map(&mut self, va: usize, v: Vma) -> Result<usize, AspaceError> {
+        if self.pages >= self.page_limit {
+            return Err(AspaceError::NoMemory);
+        }
         let page = va & !(PAGE_SIZE - 1);
         let _g = PT_LOCK.lock();
         if mmu::translate(self.l0, page).is_some() {
@@ -317,6 +335,7 @@ impl AddressSpace {
             pmm::free_page(pa);
             return Err(e.into());
         }
+        self.pages += 1;
         Ok(pa)
     }
 
@@ -524,6 +543,7 @@ impl AddressSpace {
                         let e3 = unsafe { read_volatile(l3.add(k)) };
                         if e3 & 3 == 3 && e3 & SW_OWNED != 0 {
                             pmm::free_page((e3 & ADDR_MASK) as usize);
+                            self.pages = self.pages.saturating_sub(1);
                         }
                     }
                     pmm::free_page(l3 as usize);
@@ -541,6 +561,7 @@ impl AddressSpace {
         self.l0 = 0;
         self.l1 = 0;
         self.nvma = 0;
+        self.pages = 0;
     }
 }
 
