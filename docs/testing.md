@@ -95,6 +95,10 @@ qemu-system-aarch64 ... -drive if=none,file=disk.img,format=raw,id=hd0 \
   -device virtio-blk-device,drive=hd0 -append 'root=PARTLABEL=rootfs'
 ```
 
+The EXT2 self-test also creates `/d1/d2/file`, checks `readdir_path`, removes
+the tree with `unlink`/`rmdir`, and (on a disk larger than 8 MiB) performs a
+sparse write at 4.5 MiB to exercise double-indirect blocks.
+
 Expected: `block: rootfs partition 1 'rootfs' ...`,
 `ext2: mounted ...`, and the files from the partition are visible in the shell.
 

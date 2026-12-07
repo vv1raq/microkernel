@@ -106,13 +106,17 @@ the interrupt until `irq_wait`.
 | 132 | `unlink` | `path_va` | 0 |
 | 133 | `readdir` | `index, name_va, len` | name length / 0 |
 | 134 | `input_read` | `buf_va, max_events` | event count |
+| 135 | `mkdir` | `path_va, mode` | 0 |
+| 136 | `rmdir` | `path_va` | 0 |
+| 137 | `readdir_path` | `path_va, index, name_va, len` | name length / 0 |
 
 Touch event: `{ u32 x, y, pressure, id, down, reserved }` (24 bytes).
 `down=1` — touch, `down=0` — release. Coordinates are already scaled
 to panel pixels (1080×2400).
 
 fd 0/1/2 — console. `/dev/null`, `/dev/zero`, `/dev/console`, `/dev/tty`.
-Other paths are flat names in EXT2 (with or without a leading `/`).
+EXT2 paths are hierarchical and may be absolute or relative:
+`/etc/motd`, `usr/bin/init`, `.` and `..` are supported.
 `O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400` (append is reserved).
 `read` from the console does not block: when there is no input it returns
 `-EAGAIN`, and the shell does `yield`.

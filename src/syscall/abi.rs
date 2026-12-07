@@ -171,6 +171,12 @@ pub const SYS_READDIR: u64 = 133;
 /// `input_read(buf_va, max_events) -> count`. Event:
 /// `{ u32 x, y, pressure, id, down, reserved }` (24 bytes).
 pub const SYS_INPUT_READ: u64 = 134;
+/// `mkdir(path, mode) -> 0`
+pub const SYS_MKDIR: u64 = 135;
+/// `rmdir(path) -> 0`
+pub const SYS_RMDIR: u64 = 136;
+/// `readdir_path(path, index, name_va, len) -> name_len | 0`
+pub const SYS_READDIR_PATH: u64 = 137;
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;
@@ -202,10 +208,14 @@ pub const EACCES: isize = 13;
 pub const EFAULT: isize = 14;
 pub const EBUSY: isize = 16;
 pub const EEXIST: isize = 17;
+pub const ENOTDIR: isize = 20;
+pub const EISDIR: isize = 21;
+pub const EFBIG: isize = 27;
 pub const EINVAL: isize = 22;
 pub const EMFILE: isize = 24;
 pub const ENOSPC: isize = 28;
 pub const ENOSYS: isize = 38;
+pub const ENOTEMPTY: isize = 39;
 pub const ETIMEDOUT: isize = 110;
 pub const ENOENT: isize = 2;
 pub const EIO: isize = 5;

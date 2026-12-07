@@ -65,10 +65,11 @@ running. Secondary cores start via PSCI, the boot CPU cleans the D-cache for the
 * UART: PL011 and GENI, TX/RX, IRQ + polling, input ring buffer.
 * Watchdog: `qcom,msm-watchdog`; disabling it, otherwise a periodic `WDT_RST`.
 * Block devices: virtio-mmio (legacy/modern split virtqueue, polling) and UFS HCI probe.
-* EXT2 filesystem (rev 1): superblock, group descriptor, block/inode bitmap, inode
-  table, direct + single-indirect blocks, flat root. Mounts an existing
+* EXT2 filesystem (rev 1): superblock, group descriptor, block/inode bitmap,
+  inode table, direct + single/double-indirect blocks, hierarchical directories
+  (`mkdir`/`rmdir`, `.`/`..`), files up to ~4 GiB. Mounts an existing
   EXT2 (`e2fsprogs`-compatible) or formats an empty medium. Without a disk
-  it works as ramfs; with virtio-blk it persists across boots.
+  it works as ramfs; with virtio-blk/UFS it persists across boots.
 * VFS: per-process fd table, `open/read/write/close/stat/lseek/unlink/readdir`,
   `/dev/*` special files.
 

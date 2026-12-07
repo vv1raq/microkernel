@@ -1,14 +1,13 @@
 //! Minimal EXT2-compatible filesystem.
 //!
 //! Supports the EXT2 format (rev 1): superblock, group descriptor, block/inode
-//! bitmap, inode table, direct + single-indirect blocks, root directory.
-//! The on-disk structures are compatible with `e2fsprogs` (verified by `dumpe2fs`).
-//! The FS mounts an existing EXT2 or formats an empty device.
+//! bitmap, inode table, direct + single/double-indirect blocks, and directory
+//! trees. The on-disk structures are compatible with `e2fsprogs` (verified by
+//! `dumpe2fs`). The FS mounts an existing EXT2 or formats an empty device.
 //! Without a block device it uses a 4 MiB RAM disk.
 //!
-//! Limitations: flat root (no subdirectories), names ≤255, a single group
-//! descriptor (up to 32768 blocks of 4 KiB = 128 MiB), files up to 12 direct +
-//! 1024 indirect blocks.
+//! Limitations: a single group descriptor (up to 32768 blocks of 4 KiB =
+//! 128 MiB), names <=255, max file size ~4 GiB (u32 i_size).
 
 use crate::drivers::block;
 use crate::sync::SpinLock;
@@ -24,7 +23,11 @@ const MAX_FILE_OBJ: usize = 512;
 const NAME_MAX: usize = 255;
 const DIRECT: usize = 12;
 const INDIRECT_PER_BLOCK: usize = BS / 4;
+const DOUBLE_BLOCKS: usize = INDIRECT_PER_BLOCK * INDIRECT_PER_BLOCK;
+const MAX_FILE_BYTES: u64 = ((DIRECT + INDIRECT_PER_BLOCK + DOUBLE_BLOCKS) * BS) as u64;
 const ROOT_INO: u32 = 2;
+const S_IFDIR: u16 = 0x4000;
+const S_IFREG: u16 = 0x8000;
 
 // ---- little-endian helpers ----
 fn rd16(b: &[u8], o: usize) -> u16 {
@@ -416,33 +419,73 @@ impl Fs {
             return Ok(ino.block[index]);
         }
         let i = index - DIRECT;
-        if i >= INDIRECT_PER_BLOCK || ino.block[DIRECT] == 0 {
+        if i < INDIRECT_PER_BLOCK {
+            if ino.block[DIRECT] == 0 {
+                return Ok(0);
+            }
+            let mut b = [0u8; BS];
+            self.read_block(ino.block[DIRECT], &mut b)?;
+            return Ok(rd32(&b, i * 4));
+        }
+        let j = i - INDIRECT_PER_BLOCK;
+        if j >= DOUBLE_BLOCKS || ino.block[13] == 0 {
+            return Ok(0);
+        }
+        let mut l1 = [0u8; BS];
+        self.read_block(ino.block[13], &mut l1)?;
+        let l2 = rd32(&l1, (j / INDIRECT_PER_BLOCK) * 4);
+        if l2 == 0 {
             return Ok(0);
         }
         let mut b = [0u8; BS];
-        self.read_block(ino.block[DIRECT], &mut b)?;
-        Ok(rd32(&b, i * 4))
+        self.read_block(l2, &mut b)?;
+        Ok(rd32(&b, (j % INDIRECT_PER_BLOCK) * 4))
     }
 
     fn set_inode_block(&mut self, ino: &mut Inode, index: usize, block: u32) -> Result<(), isize> {
+        let meta_blocks = (self.g.block_size / 512) as u32;
         if index < DIRECT {
             ino.block[index] = block;
             return Ok(());
         }
         let i = index - DIRECT;
-        if i >= INDIRECT_PER_BLOCK {
+        if i < INDIRECT_PER_BLOCK {
+            if ino.block[DIRECT] == 0 {
+                let ind = self.alloc_block()?;
+                self.zero_block(ind)?;
+                ino.block[DIRECT] = ind;
+                ino.blocks = ino.blocks.saturating_add(meta_blocks);
+            }
+            let mut b = [0u8; BS];
+            self.read_block(ino.block[DIRECT], &mut b)?;
+            wr32(&mut b, i * 4, block);
+            return self.write_block(ino.block[DIRECT], &b);
+        }
+        let j = i - INDIRECT_PER_BLOCK;
+        if j >= DOUBLE_BLOCKS {
             return Err(abi::ENOSPC);
         }
-        if ino.block[DIRECT] == 0 {
-            let ind = self.alloc_block()?;
-            self.zero_block(ind)?;
-            ino.block[DIRECT] = ind;
-            ino.blocks = ino.blocks.saturating_add((self.g.block_size / 512) as u32);
+        if ino.block[13] == 0 {
+            let l1 = self.alloc_block()?;
+            self.zero_block(l1)?;
+            ino.block[13] = l1;
+            ino.blocks = ino.blocks.saturating_add(meta_blocks);
+        }
+        let mut l1 = [0u8; BS];
+        self.read_block(ino.block[13], &mut l1)?;
+        let li = j / INDIRECT_PER_BLOCK;
+        let mut l2 = rd32(&l1, li * 4);
+        if l2 == 0 {
+            l2 = self.alloc_block()?;
+            self.zero_block(l2)?;
+            wr32(&mut l1, li * 4, l2);
+            self.write_block(ino.block[13], &l1)?;
+            ino.blocks = ino.blocks.saturating_add(meta_blocks);
         }
         let mut b = [0u8; BS];
-        self.read_block(ino.block[DIRECT], &mut b)?;
-        wr32(&mut b, i * 4, block);
-        self.write_block(ino.block[DIRECT], &b)
+        self.read_block(l2, &mut b)?;
+        wr32(&mut b, (j % INDIRECT_PER_BLOCK) * 4, block);
+        self.write_block(l2, &b)
     }
 
     // ---------- allocation ----------
@@ -520,6 +563,10 @@ impl Fs {
         if ino <= 2 || ino > self.g.inodes_count {
             return Ok(());
         }
+        // Clear the inode table entry as well; otherwise e2fsck reports an
+        // unattached inode even though the bitmap bit is free.
+        let empty = Inode::empty(ino);
+        self.write_inode_data(&empty)?;
         let mut im = [0u8; BS];
         self.read_block(self.g.inode_bitmap, &mut im)?;
         let idx = (ino - 1) as usize;
@@ -537,11 +584,17 @@ impl Fs {
     }
 
     // ---------- directories ----------
-    fn lookup(&mut self, name: &str) -> Result<u32, isize> {
-        let root = self.read_inode_data(ROOT_INO)?;
+    fn lookup_in_dir(&mut self, dir_ino: u32, name: &str) -> Result<u32, isize> {
+        if name.is_empty() || name.len() > NAME_MAX || name.contains('/') {
+            return Err(abi::EINVAL);
+        }
+        let dir = self.read_inode_data(dir_ino)?;
+        if (dir.mode & 0xF000) != S_IFDIR {
+            return Err(abi::ENOTDIR);
+        }
         let mut off = 0usize;
-        while off < root.size as usize {
-            let blk = self.inode_block(&root, off / self.g.block_size)?;
+        while off < dir.size as usize {
+            let blk = self.inode_block(&dir, off / self.g.block_size)?;
             if blk == 0 {
                 off += self.g.block_size;
                 continue;
@@ -549,7 +602,7 @@ impl Fs {
             let mut b = [0u8; BS];
             self.read_block(blk, &mut b)?;
             let base = off % self.g.block_size;
-            let end = (base + self.g.block_size).min(root.size as usize);
+            let end = (base + self.g.block_size).min(dir.size as usize);
             let mut p = base;
             while p + 8 <= end {
                 let ino = rd32(&b, p);
@@ -558,7 +611,11 @@ impl Fs {
                 if rec < 8 || p + rec > end {
                     break;
                 }
-                if ino != 0 && nl == name.len() && p + 8 + nl <= end && &b[p + 8..p + 8 + nl] == name.as_bytes() {
+                if ino != 0
+                    && nl == name.len()
+                    && p + 8 + nl <= end
+                    && &b[p + 8..p + 8 + nl] == name.as_bytes()
+                {
                     return Ok(ino);
                 }
                 p += rec;
@@ -568,21 +625,78 @@ impl Fs {
         Err(abi::ENOENT)
     }
 
-    fn add_dirent(&mut self, name: &str, ino: u32) -> Result<(), isize> {
+    /// Resolve an absolute or relative path to an inode.
+    fn walk(&mut self, path: &str) -> Result<u32, isize> {
+        let mut ino = ROOT_INO;
+        for comp in path.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            ino = self.lookup_in_dir(ino, comp)?;
+        }
+        Ok(ino)
+    }
+
+    fn split_path(path: &str) -> (&str, &str) {
+        let p = path.trim_end_matches('/');
+        if p.is_empty() {
+            return ("/", "");
+        }
+        match p.rfind('/') {
+            None => ("/", p),
+            Some(0) => ("/", &p[1..]),
+            Some(i) => (&p[..i], &p[i + 1..]),
+        }
+    }
+
+    fn dir_is_empty(&mut self, ino: u32) -> Result<bool, isize> {
+        let dir = self.read_inode_data(ino)?;
+        let mut off = 0usize;
+        while off < dir.size as usize {
+            let blk = self.inode_block(&dir, off / self.g.block_size)?;
+            if blk == 0 {
+                off += self.g.block_size;
+                continue;
+            }
+            let mut b = [0u8; BS];
+            self.read_block(blk, &mut b)?;
+            let mut p = 0usize;
+            while p + 8 <= self.g.block_size {
+                let eino = rd32(&b, p);
+                let rec = rd16(&b, p + 4) as usize;
+                let nl = b[p + 6] as usize;
+                if rec < 8 || p + rec > self.g.block_size || p + 8 + nl > self.g.block_size {
+                    break;
+                }
+                if eino != 0 {
+                    let n = &b[p + 8..p + 8 + nl];
+                    if n != b"." && n != b".." {
+                        return Ok(false);
+                    }
+                }
+                p += rec;
+            }
+            off += self.g.block_size;
+        }
+        Ok(true)
+    }
+
+    fn add_dirent(&mut self, dir_ino: u32, name: &str, ino: u32, file_type: u8) -> Result<(), isize> {
         if name.is_empty() || name.len() > NAME_MAX || name.contains('/') {
             return Err(abi::EINVAL);
         }
         let need = (8 + name.len() + 3) & !3;
-        let mut root = self.read_inode_data(ROOT_INO)?;
-        let mut last_block = 0u32;
+        let mut dir = self.read_inode_data(dir_ino)?;
+        if (dir.mode & 0xF000) != S_IFDIR {
+            return Err(abi::ENOTDIR);
+        }
         let mut i = 0usize;
-        while (i * self.g.block_size) < root.size as usize {
-            let blk = self.inode_block(&root, i)?;
+        while (i * self.g.block_size) < dir.size as usize {
+            let blk = self.inode_block(&dir, i)?;
             if blk == 0 {
                 i += 1;
                 continue;
             }
-            last_block = blk;
             let mut b = [0u8; BS];
             self.read_block(blk, &mut b)?;
             let mut p = 0usize;
@@ -592,26 +706,24 @@ impl Fs {
                 if rec < 8 || p + rec > self.g.block_size {
                     break;
                 }
+                let used = if eino == 0 { 0 } else { (8 + b[p + 6] as usize + 3) & !3 };
                 if eino == 0 && rec >= need {
-                    // Reuse a deleted entry.
                     wr32(&mut b, p, ino);
                     wr16(&mut b, p + 4, rec as u16);
                     b[p + 6] = name.len() as u8;
-                    b[p + 7] = 1;
+                    b[p + 7] = file_type;
                     b[p + 8..p + 8 + name.len()].copy_from_slice(name.as_bytes());
                     self.write_block(blk, &b)?;
                     return Ok(());
                 }
-                let used = if eino == 0 { 0 } else { (8 + b[p + 6] as usize + 3) & !3 };
                 if eino != 0 && rec >= need + used {
-                    // Split the entry: the new entry goes right after it.
                     let at = p + used;
                     let newrec = rec - used;
                     wr16(&mut b, p + 4, used as u16);
                     wr32(&mut b, at, ino);
                     wr16(&mut b, at + 4, newrec as u16);
                     b[at + 6] = name.len() as u8;
-                    b[at + 7] = 1;
+                    b[at + 7] = file_type;
                     b[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
                     self.write_block(blk, &b)?;
                     return Ok(());
@@ -621,28 +733,27 @@ impl Fs {
             i += 1;
         }
         // No space: add a new directory block.
-        let _ = last_block;
         let newb = self.alloc_block()?;
         self.zero_block(newb)?;
         let mut b = [0u8; BS];
         wr32(&mut b, 0, ino);
         wr16(&mut b, 4, self.g.block_size as u16);
         b[6] = name.len() as u8;
-        b[7] = 1;
+        b[7] = file_type;
         b[8..8 + name.len()].copy_from_slice(name.as_bytes());
         self.write_block(newb, &b)?;
-        let idx = root.size as usize / self.g.block_size;
-        self.set_inode_block(&mut root, idx, newb)?;
-        root.size += self.g.block_size as u32;
-        root.blocks = root.blocks.saturating_add((self.g.block_size / 512) as u32);
-        self.write_inode_data(&root)
+        let idx = dir.size as usize / self.g.block_size;
+        self.set_inode_block(&mut dir, idx, newb)?;
+        dir.size += self.g.block_size as u32;
+        dir.blocks = dir.blocks.saturating_add((self.g.block_size / 512) as u32);
+        self.write_inode_data(&dir)
     }
 
-    fn remove_dirent(&mut self, name: &str) -> Result<(), isize> {
-        let root = self.read_inode_data(ROOT_INO)?;
+    fn remove_dirent(&mut self, dir_ino: u32, name: &str) -> Result<(), isize> {
+        let dir = self.read_inode_data(dir_ino)?;
         let mut off = 0usize;
-        while off < root.size as usize {
-            let blk = self.inode_block(&root, off / self.g.block_size)?;
+        while off < dir.size as usize {
+            let blk = self.inode_block(&dir, off / self.g.block_size)?;
             if blk == 0 {
                 off += self.g.block_size;
                 continue;
@@ -673,6 +784,14 @@ impl Fs {
         Err(abi::ENOENT)
     }
 
+    fn adjust_used_dirs(&mut self, delta: i32) -> Result<(), isize> {
+        let mut gd = [0u8; BS];
+        self.read_block(self.g.gd_block, &mut gd)?;
+        let v = (rd16(&gd, 16) as i32 + delta).max(0) as u16;
+        wr16(&mut gd, 16, v);
+        self.write_block(self.g.gd_block, &gd)
+    }
+
     // ---------- file ops ----------
     fn truncate(&mut self, ino: &mut Inode) -> Result<(), isize> {
         for i in 0..DIRECT {
@@ -693,16 +812,46 @@ impl Fs {
             self.free_block(ino.block[DIRECT])?;
             ino.block[DIRECT] = 0;
         }
+        if ino.block[13] != 0 {
+            let mut l1 = [0u8; BS];
+            self.read_block(ino.block[13], &mut l1)?;
+            for i in 0..INDIRECT_PER_BLOCK {
+                let l2 = rd32(&l1, i * 4);
+                if l2 == 0 {
+                    continue;
+                }
+                let mut b = [0u8; BS];
+                self.read_block(l2, &mut b)?;
+                for k in 0..INDIRECT_PER_BLOCK {
+                    let blk = rd32(&b, k * 4);
+                    if blk != 0 {
+                        self.free_block(blk)?;
+                    }
+                }
+                self.free_block(l2)?;
+            }
+            self.free_block(ino.block[13])?;
+            ino.block[13] = 0;
+        }
         ino.size = 0;
         ino.blocks = 0;
         self.write_inode_data(ino)
     }
 
-    fn open(&mut self, name: &str, create: bool, trunc: bool) -> Result<u32, isize> {
-        match self.lookup(name) {
+    fn open(&mut self, path: &str, create: bool, trunc: bool) -> Result<u32, isize> {
+        let (parent_path, name) = Self::split_path(path);
+        if name.is_empty() {
+            return Err(abi::EISDIR);
+        }
+        let parent = self.walk(parent_path)?;
+        match self.lookup_in_dir(parent, name) {
             Ok(ino) => {
+                let inode = self.read_inode_data(ino)?;
+                if (inode.mode & 0xF000) == S_IFDIR {
+                    return Err(abi::EISDIR);
+                }
                 if trunc {
-                    let mut inode = self.read_inode_data(ino)?;
+                    let mut inode = inode;
                     self.truncate(&mut inode)?;
                 }
                 Ok(ino)
@@ -710,10 +859,10 @@ impl Fs {
             Err(abi::ENOENT) if create => {
                 let ino = self.alloc_inode()?;
                 let mut inode = Inode::empty(ino);
-                inode.mode = 0x81a4; // S_IFREG | 0644
+                inode.mode = S_IFREG | 0o644;
                 inode.links = 1;
                 self.write_inode_data(&inode)?;
-                if let Err(e) = self.add_dirent(name, ino) {
+                if let Err(e) = self.add_dirent(parent, name, ino, 1) {
                     let _ = self.free_inode(ino);
                     return Err(e);
                 }
@@ -721,6 +870,87 @@ impl Fs {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<u32, isize> {
+        let (parent_path, name) = Self::split_path(path);
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(abi::EINVAL);
+        }
+        let parent = self.walk(parent_path)?;
+        let pinode = self.read_inode_data(parent)?;
+        if (pinode.mode & 0xF000) != S_IFDIR {
+            return Err(abi::ENOTDIR);
+        }
+        if self.lookup_in_dir(parent, name).is_ok() {
+            return Err(abi::EEXIST);
+        }
+        let ino = self.alloc_inode()?;
+        let block = match self.alloc_block() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.free_inode(ino);
+                return Err(e);
+            }
+        };
+        self.zero_block(block)?;
+        let mut dir = Inode::empty(ino);
+        dir.mode = S_IFDIR | 0o755;
+        dir.links = 2;
+        dir.size = self.g.block_size as u32;
+        dir.blocks = (self.g.block_size / 512) as u32;
+        dir.block[0] = block;
+        self.write_inode_data(&dir)?;
+
+        // "." and ".." entries.
+        let mut b = [0u8; BS];
+        wr32(&mut b, 0, ino);
+        wr16(&mut b, 4, 12);
+        b[6] = 1;
+        b[7] = 2;
+        b[8] = b'.';
+        wr32(&mut b, 12, parent);
+        wr16(&mut b, 16, (self.g.block_size - 12) as u16);
+        b[18] = 2;
+        b[19] = 2;
+        b[20] = b'.';
+        b[21] = b'.';
+        self.write_block(block, &b)?;
+
+        if let Err(e) = self.add_dirent(parent, name, ino, 2) {
+            let _ = self.free_block(block);
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
+        let mut p = pinode;
+        p.links = p.links.saturating_add(1);
+        self.write_inode_data(&p)?;
+        self.adjust_used_dirs(1)?;
+        Ok(ino)
+    }
+
+    fn rmdir(&mut self, path: &str) -> Result<(), isize> {
+        let (parent_path, name) = Self::split_path(path);
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(abi::EINVAL);
+        }
+        let parent = self.walk(parent_path)?;
+        let ino = self.lookup_in_dir(parent, name)?;
+        let mut inode = self.read_inode_data(ino)?;
+        if (inode.mode & 0xF000) != S_IFDIR {
+            return Err(abi::ENOTDIR);
+        }
+        if !self.dir_is_empty(ino)? {
+            return Err(abi::ENOTEMPTY);
+        }
+        self.remove_dirent(parent, name)?;
+        self.truncate(&mut inode)?;
+        self.free_inode(ino)?;
+        self.adjust_used_dirs(-1)?;
+        let mut p = self.read_inode_data(parent)?;
+        p.links = p.links.saturating_sub(1);
+        self.write_inode_data(&p)?;
+        Ok(())
     }
 
     fn read_file(&mut self, ino: u32, off: usize, buf: &mut [u8]) -> Result<usize, isize> {
@@ -749,7 +979,8 @@ impl Fs {
     }
 
     fn write_file(&mut self, ino: u32, off: usize, data: &[u8]) -> Result<usize, isize> {
-        if off.checked_add(data.len()).map_or(true, |e| e > (DIRECT + INDIRECT_PER_BLOCK) * self.g.block_size) {
+        let end = off.checked_add(data.len()).ok_or(abi::ENOSPC)?;
+        if end as u64 > MAX_FILE_BYTES || end > u32::MAX as usize {
             return Err(abi::ENOSPC);
         }
         let mut inode = self.read_inode_data(ino)?;
@@ -779,11 +1010,19 @@ impl Fs {
         Ok(data.len())
     }
 
-    fn unlink(&mut self, name: &str) -> Result<(), isize> {
-        let ino = self.lookup(name)?;
+    fn unlink(&mut self, path: &str) -> Result<(), isize> {
+        let (parent_path, name) = Self::split_path(path);
+        if name.is_empty() {
+            return Err(abi::EISDIR);
+        }
+        let parent = self.walk(parent_path)?;
+        let ino = self.lookup_in_dir(parent, name)?;
         let mut inode = self.read_inode_data(ino)?;
+        if (inode.mode & 0xF000) == S_IFDIR {
+            return Err(abi::EISDIR);
+        }
+        self.remove_dirent(parent, name)?;
         self.truncate(&mut inode)?;
-        self.remove_dirent(name)?;
         inode.links = inode.links.saturating_sub(1);
         if inode.links == 0 {
             self.free_inode(ino)?;
@@ -795,18 +1034,26 @@ impl Fs {
 
     fn stat(&mut self, ino: u32, st: &mut Stat) -> Result<(), isize> {
         let i = self.read_inode_data(ino)?;
-        *st = Stat::new_reg(ino as u64, i.size as i64, (i.mode & 0o777) as u32);
+        if (i.mode & 0xF000) == S_IFDIR {
+            *st = Stat::new_dir(ino as u64, i.size as i64, (i.mode & 0o777) as u32);
+        } else {
+            *st = Stat::new_reg(ino as u64, i.size as i64, (i.mode & 0o777) as u32);
+        }
         Ok(())
     }
 
-    fn readdir(&mut self, index: usize, out: &mut [u8]) -> usize {
-        let Ok(root) = self.read_inode_data(ROOT_INO) else {
-            return 0;
+    fn readdir_path(&mut self, path: &str, index: usize, out: &mut [u8]) -> isize {
+        let dir = match self.walk(path) {
+            Ok(i) => match self.read_inode_data(i) {
+                Ok(d) if (d.mode & 0xF000) == S_IFDIR => d,
+                _ => return -abi::ENOTDIR,
+            },
+            Err(e) => return -e,
         };
         let mut seen = 0usize;
         let mut off = 0usize;
-        while off < root.size as usize {
-            let Ok(blk) = self.inode_block(&root, off / self.g.block_size) else {
+        while off < dir.size as usize {
+            let Ok(blk) = self.inode_block(&dir, off / self.g.block_size) else {
                 break;
             };
             if blk == 0 {
@@ -833,7 +1080,7 @@ impl Fs {
                     if seen == index {
                         let n = nl.min(out.len());
                         out[..n].copy_from_slice(&name[..n]);
-                        return n;
+                        return n as isize;
                     }
                     seen += 1;
                 }
@@ -900,12 +1147,12 @@ pub fn init() -> bool {
     }
 }
 
-pub fn open(name: &str, create: bool, trunc: bool) -> Result<usize, isize> {
+pub fn open(path: &str, create: bool, trunc: bool) -> Result<usize, isize> {
     let mut g = FS.lock();
     if !g.mounted {
         return Err(abi::EIO);
     }
-    g.open(name, create, trunc).map(|v| v as usize)
+    g.open(path, create, trunc).map(|v| v as usize)
 }
 
 pub fn read(id: usize, off: usize, buf: &mut [u8]) -> Result<usize, isize> {
@@ -928,19 +1175,36 @@ pub fn stat(id: usize, st: &mut Stat) -> Result<(), isize> {
     g.stat(id as u32, st)
 }
 
-pub fn lookup(name: &str) -> Option<usize> {
+pub fn lookup(path: &str) -> Option<usize> {
     let mut g = FS.lock();
-    g.lookup(name).ok().map(|v| v as usize)
+    g.walk(path).ok().map(|v| v as usize)
 }
 
 pub fn readdir(index: usize, out: &mut [u8]) -> usize {
     let mut g = FS.lock();
-    g.readdir(index, out)
+    let r = g.readdir_path("/", index, out);
+    if r < 0 { 0 } else { r as usize }
 }
 
-pub fn unlink(name: &str) -> Result<(), isize> {
+pub fn readdir_path(path: &str, index: usize, out: &mut [u8]) -> Result<usize, isize> {
     let mut g = FS.lock();
-    g.unlink(name)
+    let r = g.readdir_path(path, index, out);
+    if r < 0 { Err(-r) } else { Ok(r as usize) }
+}
+
+pub fn mkdir(path: &str) -> Result<(), isize> {
+    let mut g = FS.lock();
+    g.mkdir(path).map(|_| ())
+}
+
+pub fn rmdir(path: &str) -> Result<(), isize> {
+    let mut g = FS.lock();
+    g.rmdir(path)
+}
+
+pub fn unlink(path: &str) -> Result<(), isize> {
+    let mut g = FS.lock();
+    g.unlink(path)
 }
 
 const fn make_file_objs() -> [FsFile; MAX_FILE_OBJ] {
@@ -1014,6 +1278,46 @@ pub fn selftest() -> bool {
         stat(id, &mut st)?;
         if st.st_size != data.len() as i64 {
             return Err(abi::EIO);
+        }
+
+        // Directory tree: /d1/d2/file.
+        mkdir("/d1")?;
+        mkdir("/d1/d2")?;
+        let f = open("/d1/d2/file", true, true)?;
+        write(f, 0, b"nested\n")?;
+        let mut nbuf = [0u8; 16];
+        let nn = read(f, 0, &mut nbuf)?;
+        if nn != 7 || &nbuf[..7] != b"nested\n" {
+            return Err(abi::EIO);
+        }
+        let mut nst = Stat::default();
+        stat(f, &mut nst)?;
+        if nst.st_size != 7 {
+            return Err(abi::EIO);
+        }
+        if readdir_path("/d1/d2", 0, &mut nbuf).ok() != Some(4) || &nbuf[..4] != b"file" {
+            return Err(abi::EIO);
+        }
+        if rmdir("/d1/d2").is_ok() {
+            return Err(abi::ENOTEMPTY);
+        }
+        unlink("/d1/d2/file")?;
+        rmdir("/d1/d2")?;
+        rmdir("/d1")?;
+
+        // Double-indirect path: sparse write beyond single-indirect range.
+        // Skip on the 4 MiB RAM disk.
+        if block::capacity_sectors() > 16 * 1024 {
+            let big = open("/.big", true, true)?;
+            let off = 4_500_000usize;
+            let chunk = [0x5au8; 4096];
+            write(big, off, &chunk)?;
+            let mut back = [0u8; 4096];
+            let bn = read(big, off, &mut back)?;
+            if bn != back.len() || back != chunk {
+                return Err(abi::EIO);
+            }
+            unlink("/.big")?;
         }
         Ok(())
     })();

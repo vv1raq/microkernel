@@ -1088,15 +1088,52 @@ cat_done:
 cmd_try_rm:
     ldrb    w9, [x0]
     cmp     w9, #'r'
-    b.ne    cmd_try_write
+    b.ne    cmd_try_mkdir
     ldrb    w9, [x0, #1]
     cmp     w9, #'m'
-    b.ne    cmd_try_write
+    b.ne    cmd_try_mkdir
     ldrb    w9, [x0, #2]
     cmp     w9, #32
-    b.ne    cmd_try_write
+    b.ne    cmd_try_mkdir
     add     x0, x0, #3
     mov     x8, #132                // SYS_UNLINK
+    svc     #0
+    cmp     x0, #0
+    b.ne    cmd_err_io
+    b       cmd_ret
+cmd_try_mkdir:
+    ldr     w9, [x0]
+    mov     w10, #0x6b6d
+    movk    w10, #0x6964, lsl #16    // "mkdi"
+    cmp     w9, w10
+    b.ne    cmd_try_rmdir
+    ldrb    w9, [x0, #4]
+    cmp     w9, #'r'
+    b.ne    cmd_try_rmdir
+    ldrb    w9, [x0, #5]
+    cmp     w9, #32
+    b.ne    cmd_try_rmdir
+    add     x0, x0, #6
+    mov     x1, #0x1ed              // 0755
+    mov     x8, #135                // SYS_MKDIR
+    svc     #0
+    cmp     x0, #0
+    b.ne    cmd_err_io
+    b       cmd_ret
+cmd_try_rmdir:
+    ldr     w9, [x0]
+    mov     w10, #0x6d72
+    movk    w10, #0x6964, lsl #16    // "rmdi"
+    cmp     w9, w10
+    b.ne    cmd_try_write
+    ldrb    w9, [x0, #4]
+    cmp     w9, #'r'
+    b.ne    cmd_try_write
+    ldrb    w9, [x0, #5]
+    cmp     w9, #32
+    b.ne    cmd_try_write
+    add     x0, x0, #6
+    mov     x8, #136                // SYS_RMDIR
     svc     #0
     cmp     x0, #0
     b.ne    cmd_err_io
@@ -1346,7 +1383,7 @@ msg_bs:
     .ascii "\b \b"
 msg_bs_end:
 msg_usage:
-    .ascii "commands: help ls cat FILE write FILE TEXT rm FILE echo TEXT exit\n"
+    .ascii "commands: help ls cat FILE write FILE TEXT rm FILE mkdir DIR rmdir DIR echo TEXT exit\n"
 msg_usage_end:
 msg_args:
     .ascii "shell: missing argument\n"

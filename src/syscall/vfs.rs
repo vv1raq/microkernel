@@ -28,6 +28,7 @@ pub enum OpenFlags {
 #[repr(u32)]
 pub enum FileMode {
     IFREG = 0x8000,
+    IFDIR = 0x4000,
     IFCHR = 0x2000,
     IFIFO = 0x1000,
 }
@@ -74,6 +75,12 @@ impl Stat {
             st_ctime: 0,
             st_ctime_nsec: 0,
         }
+    }
+
+    pub(crate) fn new_dir(ino: u64, size: i64, mode: u32) -> Self {
+        let mut st = Self::new_reg(ino, size, mode);
+        st.st_mode = FileMode::IFDIR as u32 | (mode & 0o777);
+        st
     }
 
     pub(crate) fn new_reg(ino: u64, size: i64, mode: u32) -> Self {
@@ -376,14 +383,13 @@ fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
         "/dev/null" => NullFile::new(),
         "/dev/zero" => ZeroFile::new(),
         _ => {
-            // Absolute and relative paths are equivalent: the FS is flat.
             let name = path.strip_prefix('/').unwrap_or(path);
-            if name.is_empty() || name.contains('/') {
-                return Err(abi::ENOENT);
+            if name.is_empty() {
+                return Err(abi::EISDIR);
             }
             let create = flags & 0x40 != 0; // O_CREAT
             let trunc = flags & 0x200 != 0; // O_TRUNC
-            let id = crate::fs::open(name, create, trunc)?;
+            let id = crate::fs::open(path, create, trunc)?;
             crate::fs::file(id)
         }
     };
@@ -505,9 +511,14 @@ pub fn sys_stat(path_va: usize, stat_va: usize) -> SysResult<isize> {
     let len = read_user_cstr(pid, path_va, &mut path_buf)?;
     let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
 
-    let desc = vfs_open(path, 0)?; // flags are irrelevant for stat
     let mut st = Stat::default();
-    desc.stat(&mut st)?;
+    if path.starts_with("/dev/") {
+        let desc = vfs_open(path, 0)?;
+        desc.stat(&mut st)?;
+    } else {
+        let id = crate::fs::lookup(path).ok_or(abi::ENOENT)?;
+        crate::fs::stat(id, &mut st)?;
+    }
 
     let bytes = unsafe {
         core::slice::from_raw_parts(
@@ -557,15 +568,51 @@ pub fn sys_unlink(path_va: usize) -> SysResult<isize> {
     let mut path_buf = [0u8; config::FS_MAX_PATH_LEN];
     let len = read_user_cstr(pid, path_va, &mut path_buf)?;
     let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
-    let name = path.strip_prefix('/').unwrap_or(path);
-    if name.is_empty() || name.contains('/') || path.starts_with("/dev/") {
+    if path.is_empty() || path == "/" || path.starts_with("/dev/") {
         return Err(abi::EINVAL);
     }
-    crate::fs::unlink(name)?;
+    crate::fs::unlink(path)?;
+    Ok(0)
+}
+
+/// `mkdir(path) -> 0`.
+pub fn sys_mkdir(path_va: usize, _mode: u32) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    let mut path_buf = [0u8; config::FS_MAX_PATH_LEN];
+    let len = read_user_cstr(pid, path_va, &mut path_buf)?;
+    let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
+    crate::fs::mkdir(path)?;
+    Ok(0)
+}
+
+/// `rmdir(path) -> 0`.
+pub fn sys_rmdir(path_va: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    let mut path_buf = [0u8; config::FS_MAX_PATH_LEN];
+    let len = read_user_cstr(pid, path_va, &mut path_buf)?;
+    let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
+    crate::fs::rmdir(path)?;
     Ok(0)
 }
 
 /// `readdir(index, name_va, len) -> name_len | 0`.
+pub fn sys_readdir_path(path_va: usize, index: usize, name_va: usize, len: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    if name_va == 0 || len == 0 || len > config::FS_MAX_NAME_LEN {
+        return Err(abi::EINVAL);
+    }
+    let mut path_buf = [0u8; config::FS_MAX_PATH_LEN];
+    let plen = read_user_cstr(pid, path_va, &mut path_buf)?;
+    let path = core::str::from_utf8(&path_buf[..plen]).map_err(|_| abi::EINVAL)?;
+    let mut buf = [0u8; config::FS_MAX_NAME_LEN];
+    let n = crate::fs::readdir_path(path, index, &mut buf[..len])?;
+    if n == 0 {
+        return Ok(0);
+    }
+    proc::with_sys(pid, |p| p.write_user_checked(name_va, &buf[..n]))?;
+    Ok(n as isize)
+}
+
 pub fn sys_readdir(index: usize, name_va: usize, len: usize) -> SysResult<isize> {
     let pid = proc::current().ok_or(abi::ESRCH)?;
     if name_va == 0 || len == 0 || len > config::FS_MAX_NAME_LEN {
