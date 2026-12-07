@@ -71,6 +71,10 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let ndev = drivers::registry::discover(fdt.as_ref());
     let (ndrv, _) = drivers::registry::counts();
     kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
+    let nplat = drivers::qcom::init(fdt.as_ref());
+    if nplat != 0 {
+        kprintln!("platform: {} Qualcomm blocks initialized", nplat);
+    }
     // virtio-blk нужен до ФС/init: QEMU без -drive просто не найдёт block.
     if drivers::block::init(fdt.as_ref()) {
         drivers::block::selftest();

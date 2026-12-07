@@ -1,6 +1,8 @@
 pub mod block;
 pub mod gic;
 pub mod irq_route;
+pub mod mmio;
+pub mod qcom;
 pub mod registry;
 pub mod timer;
 pub mod uart;
