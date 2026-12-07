@@ -34,6 +34,8 @@ pub const PMM_MAX_RESERVED: usize = 96;
 pub const BACKTRACE_MAX_DEPTH: usize = 24;
 /// Вызвать `brk #0` после старта (проверка обработчика исключений).
 pub const BOOT_SELFTEST_EXCEPTION: bool = false;
+/// Запускать EL0-shell после самотестов.
+pub const BOOT_SHELL: bool = true;
 
 // ---- Планировщик (этап 3) ----
 pub const SCHED_HZ: u32 = 100;

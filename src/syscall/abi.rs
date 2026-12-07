@@ -164,6 +164,10 @@ pub const FUTEX_WAKE: u64 = 1;
 pub const SYS_SIGNAL: u64 = 130;
 /// Возврат из обработчика сигнала (вызывается трамплином ядра).
 pub const SYS_SIGRETURN: u64 = 131;
+/// `unlink(path) -> 0`
+pub const SYS_UNLINK: u64 = 132;
+/// `readdir(index, name_va, len) -> name_len | 0` — имя файла в корне MKFS.
+pub const SYS_READDIR: u64 = 133;
 
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;

@@ -314,6 +314,26 @@ pub fn list(out: &mut [(&'static str, usize)]) -> usize {
     n
 }
 
+/// Имя файла по индексу каталога (0 — первый). Копирует байты в `out`,
+/// возвращает длину или 0, если записей больше нет.
+pub fn readdir(index: usize, out: &mut [u8]) -> usize {
+    let g = FS.lock();
+    let mut seen = 0usize;
+    for ino in g.inodes.iter() {
+        if !ino.used {
+            continue;
+        }
+        if seen == index {
+            let name = inode_name(ino).as_bytes();
+            let n = name.len().min(out.len());
+            out[..n].copy_from_slice(&name[..n]);
+            return n;
+        }
+        seen += 1;
+    }
+    0
+}
+
 /// Удалить файл.
 pub fn unlink(name: &str) -> Result<(), isize> {
     let mut g = FS.lock();

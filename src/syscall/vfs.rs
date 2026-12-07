@@ -247,9 +247,30 @@ impl ConsoleFile {
 }
 
 impl File for ConsoleFile {
-    fn read(&self, _buf: &mut [u8], _offset: &mut usize) -> SysResult<usize> {
-        // stdin: пока не реализован (нет драйвера ввода), возвращаем EOF.
-        Ok(0)
+    fn read(&self, buf: &mut [u8], _offset: &mut usize) -> SysResult<usize> {
+        // stdin не блокируется в ядре: шелл получает EAGAIN и делает yield,
+        // иначе syscall держал бы PROC_LOCK во время ожидания ввода.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match crate::console::read_byte() {
+            Some(b) => {
+                buf[0] = b;
+                Ok(1)
+            }
+            None => {
+                // Резервный polling: если IRQ UART не пришёл (или GIC ещё не
+                // доставил его), забираем байты из FIFO напрямую.
+                let _ = crate::console::uart::poll_rx();
+                match crate::console::read_byte() {
+                    Some(b) => {
+                        buf[0] = b;
+                        Ok(1)
+                    }
+                    None => Err(abi::EAGAIN),
+                }
+            }
+        }
     }
 
     fn write(&self, buf: &[u8], _offset: &mut usize) -> SysResult<usize> {
@@ -357,9 +378,8 @@ fn vfs_open(path: &str, flags: u32) -> SysResult<FileDesc> {
         "/dev/null" => NullFile::new(),
         "/dev/zero" => ZeroFile::new(),
         _ => {
-            let Some(name) = path.strip_prefix('/') else {
-                return Err(abi::ENOENT);
-            };
+            // Абсолютный и относительный путь эквивалентны: ФС плоская.
+            let name = path.strip_prefix('/').unwrap_or(path);
             if name.is_empty() || name.contains('/') {
                 return Err(abi::ENOENT);
             }
@@ -531,6 +551,35 @@ pub fn sys_lseek(fd: usize, offset: isize, whence: i32) -> SysResult<isize> {
         desc.seek(whence, offset)
     })?;
     Ok(new_off as isize)
+}
+
+/// `unlink(path) -> 0`.
+pub fn sys_unlink(path_va: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    let mut path_buf = [0u8; config::FS_MAX_PATH_LEN];
+    let len = read_user_cstr(pid, path_va, &mut path_buf)?;
+    let path = core::str::from_utf8(&path_buf[..len]).map_err(|_| abi::EINVAL)?;
+    let name = path.strip_prefix('/').unwrap_or(path);
+    if name.is_empty() || name.contains('/') || path.starts_with("/dev/") {
+        return Err(abi::EINVAL);
+    }
+    crate::fs::unlink(name)?;
+    Ok(0)
+}
+
+/// `readdir(index, name_va, len) -> name_len | 0`.
+pub fn sys_readdir(index: usize, name_va: usize, len: usize) -> SysResult<isize> {
+    let pid = proc::current().ok_or(abi::ESRCH)?;
+    if name_va == 0 || len == 0 || len > config::FS_MAX_NAME_LEN {
+        return Err(abi::EINVAL);
+    }
+    let mut buf = [0u8; config::FS_MAX_NAME_LEN];
+    let n = crate::fs::readdir(index, &mut buf[..len]);
+    if n == 0 {
+        return Ok(0);
+    }
+    proc::with_sys(pid, |p| p.write_user_checked(name_va, &buf[..n]))?;
+    Ok(n as isize)
 }
 
 /// Инициализация стандартных дескрипторов (0, 1, 2) для нового процесса.

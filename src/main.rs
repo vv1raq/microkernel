@@ -110,6 +110,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     if sched::spawn("ktest", sched::selftest::ktest_main, 0, config::DEFAULT_PRIORITY).is_none() {
         panic!("cannot spawn ktest");
     }
+    if config::BOOT_SHELL {
+        // init/shell — первая интерактивная EL0-программа. Самотесты идут
+        // параллельно; shell ждёт 2 с, поэтому лог не смешивается.
+        if let Err(e) = user::spawn(9) {
+            kprintln!("shell: cannot spawn (errno {})", e);
+        }
+    }
     kprintln!("entering scheduler (Ctrl-A X to quit QEMU)");
     sched::run_idle()
 }

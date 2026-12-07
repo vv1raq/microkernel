@@ -26,6 +26,8 @@ __user_init_start:
     b.eq    child_guard
     cmp     x19, #8
     b.eq    signal_test
+    cmp     x19, #9
+    b.eq    shell
 
     // ---- stack demand paging ----
     mov     x9, sp
@@ -910,6 +912,296 @@ fstat_ok:
     svc     #0
     b       fail
 
+// ---- init/shell: чтение строки, базовые утилиты ----
+// Стек: [sp, sp+512) — строка, [sp+512, sp+1024) — timespec, [sp+1024..) — вывод.
+shell:
+    sub     sp, sp, #2048
+    add     x23, sp, #1024          // scratch для вывода
+
+    // Дать self-tests завершиться, чтобы приглашение не смешивалось с логом.
+    mov     x9, #2
+    str     x9, [sp, #512]          // tv_sec
+    str     xzr, [sp, #520]         // tv_nsec
+    add     x0, sp, #512
+    mov     x1, #0
+    mov     x8, #115                // SYS_NANOSLEEP
+    svc     #0
+
+    adrp    x1, msg_shell
+    add     x1, x1, :lo12:msg_shell
+    mov     x2, #(msg_shell_end - msg_shell)
+    bl      puts1
+shell_prompt:
+    adrp    x1, msg_prompt
+    add     x1, x1, :lo12:msg_prompt
+    mov     x2, #(msg_prompt_end - msg_prompt)
+    bl      puts1
+    mov     x21, sp                 // line buffer
+    mov     x22, #0                 // length
+shell_read:
+    mov     x0, #0                  // fd 0
+    add     x1, x21, x22
+    mov     x2, #1
+    mov     x8, #90                 // SYS_READ
+    svc     #0
+    cmp     x0, #1
+    b.eq    shell_char
+    cmn     x0, #11                 // -EAGAIN
+    b.ne    shell_prompt
+    mov     x8, #71                 // SYS_YIELD
+    svc     #0
+    b       shell_read
+shell_char:
+    ldrb    w9, [x21, x22]
+    cmp     w9, #10
+    b.eq    shell_line
+    cmp     w9, #13
+    b.eq    shell_line
+    cmp     w9, #127
+    b.eq    shell_bs
+    cmp     x22, #500
+    b.hs    shell_read
+    mov     w0, w9
+    bl      echo_char
+    add     x22, x22, #1
+    b       shell_read
+shell_bs:
+    cbz     x22, shell_read
+    sub     x22, x22, #1
+    adrp    x1, msg_bs
+    add     x1, x1, :lo12:msg_bs
+    mov     x2, #(msg_bs_end - msg_bs)
+    bl      puts1
+    b       shell_read
+shell_line:
+    mov     w9, #0
+    strb    w9, [x21, x22]
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #(msg_nl_end - msg_nl)
+    bl      puts1
+    mov     x0, x21
+    bl      cmd_dispatch
+    b       shell_prompt
+
+// x0 = char, echo через scratch.
+echo_char:
+    strb    w0, [x23]
+    mov     x1, x23
+    mov     x2, #1
+    b       puts1
+
+// x1 = buf, x2 = len -> write(1, buf, len)
+puts1:
+    mov     x0, #1
+    mov     x8, #70                 // SYS_WRITE
+    svc     #0
+    ret
+
+// x1 = строка -> напечатать + \n
+puts_nl:
+    mov     x0, #1
+    mov     x8, #70
+    svc     #0
+    adrp    x1, msg_nl
+    add     x1, x1, :lo12:msg_nl
+    mov     x2, #(msg_nl_end - msg_nl)
+    b       puts1
+
+// x0 = C-строка -> длина в x0
+strlen:
+    mov     x9, #0
+1:  ldrb    w10, [x0, x9]
+    cbz     w10, 2f
+    add     x9, x9, #1
+    b       1b
+2:  mov     x0, x9
+    ret
+
+// x0 = line
+cmd_dispatch:
+    mov     x28, x30                // helpers используют bl -> сохранить LR
+    ldrb    w9, [x0]
+    cbz     w9, cmd_ret
+    // "help"
+    ldr     w9, [x0]
+    mov     w10, #0x6568
+    movk    w10, #0x706c, lsl #16    // "help"
+    cmp     w9, w10
+    b.ne    cmd_try_ls
+    ldrb    w9, [x0, #4]
+    cbnz    w9, cmd_try_ls
+    b       cmd_help
+cmd_try_ls:
+    ldrb    w9, [x0]
+    cmp     w9, #'l'
+    b.ne    cmd_try_exit
+    ldrb    w9, [x0, #1]
+    cmp     w9, #'s'
+    b.ne    cmd_try_exit
+    ldrb    w9, [x0, #2]
+    cbz     w9, cmd_ls
+cmd_try_exit:
+    ldr     w9, [x0]
+    mov     w10, #0x7865
+    movk    w10, #0x7469, lsl #16    // "exit"
+    cmp     w9, w10
+    b.ne    cmd_try_cat
+    ldrb    w9, [x0, #4]
+    cbnz    w9, cmd_try_cat
+    mov     x0, #0
+    mov     x8, #93                 // SYS_EXIT
+    svc     #0
+cmd_try_cat:
+    ldr     w9, [x0]
+    mov     w10, #0x6163
+    movk    w10, #0x2074, lsl #16    // "cat "
+    cmp     w9, w10
+    b.ne    cmd_try_rm
+    add     x21, x0, #4
+    add     x22, sp, #1024
+    mov     x0, x21
+    mov     x1, #0
+    mov     x2, #0
+    mov     x8, #89                 // SYS_OPEN
+    svc     #0
+    cmp     x0, #0
+    b.lt    cmd_err_open
+    mov     x25, x0
+cat_loop:
+    mov     x0, x25
+    mov     x1, x22
+    mov     x2, #512
+    mov     x8, #90                 // SYS_READ
+    svc     #0
+    cmp     x0, #0
+    b.le    cat_done
+    mov     x2, x0
+    mov     x1, x22
+    bl      puts1
+    b       cat_loop
+cat_done:
+    mov     x0, x25
+    mov     x8, #91                 // SYS_CLOSE
+    svc     #0
+    b       cmd_ret
+cmd_try_rm:
+    ldrb    w9, [x0]
+    cmp     w9, #'r'
+    b.ne    cmd_try_write
+    ldrb    w9, [x0, #1]
+    cmp     w9, #'m'
+    b.ne    cmd_try_write
+    ldrb    w9, [x0, #2]
+    cmp     w9, #32
+    b.ne    cmd_try_write
+    add     x0, x0, #3
+    mov     x8, #132                // SYS_UNLINK
+    svc     #0
+    cmp     x0, #0
+    b.ne    cmd_err_io
+    b       cmd_ret
+cmd_try_write:
+    ldr     w9, [x0]
+    mov     w10, #0x7277
+    movk    w10, #0x7469, lsl #16    // "writ"
+    cmp     w9, w10
+    b.ne    cmd_try_echo
+    ldrb    w9, [x0, #4]
+    cmp     w9, #'e'
+    b.ne    cmd_try_echo
+    ldrb    w9, [x0, #5]
+    cmp     w9, #32
+    b.ne    cmd_try_echo
+    add     x21, x0, #6             // имя
+    mov     x22, x21
+1:  ldrb    w9, [x22]
+    cbz     w9, cmd_err_args
+    cmp     w9, #32
+    b.eq    2f
+    add     x22, x22, #1
+    b       1b
+2:  strb    wzr, [x22]             // завершить имя
+    add     x23, x22, #1            // текст
+    mov     x0, x21
+    mov     x1, #0x241              // O_WRONLY|O_CREAT|O_TRUNC
+    mov     x2, #0
+    mov     x8, #89                 // SYS_OPEN
+    svc     #0
+    cmp     x0, #0
+    b.lt    cmd_err_open
+    mov     x25, x0
+    mov     x0, x23
+    bl      strlen
+    mov     x2, x0
+    mov     x1, x23
+    mov     x0, x25
+    mov     x8, #70                 // SYS_WRITE
+    svc     #0
+    mov     x0, x25
+    mov     x8, #91                 // SYS_CLOSE
+    svc     #0
+    b       cmd_ret
+cmd_try_echo:
+    ldr     w9, [x0]
+    mov     w10, #0x6365
+    movk    w10, #0x6f68, lsl #16    // "echo"
+    cmp     w9, w10
+    b.ne    cmd_unknown
+    ldrb    w9, [x0, #4]
+    cmp     w9, #32
+    b.ne    cmd_unknown
+    add     x21, x0, #5
+    mov     x0, x21
+    bl      strlen
+    mov     x2, x0
+    mov     x1, x21
+    bl      puts_nl
+    b       cmd_ret
+cmd_ls:
+    mov     x24, #0
+ls_loop:
+    mov     x0, x24
+    mov     x1, x23
+    mov     x2, #64
+    mov     x8, #133                // SYS_READDIR
+    svc     #0
+    cmp     x0, #0
+    b.le    cmd_ret
+    mov     x2, x0
+    mov     x1, x23
+    bl      puts_nl
+    add     x24, x24, #1
+    b       ls_loop
+cmd_help:
+    adrp    x1, msg_usage
+    add     x1, x1, :lo12:msg_usage
+    mov     x2, #(msg_usage_end - msg_usage)
+    b       puts1
+cmd_err_args:
+    adrp    x1, msg_args
+    add     x1, x1, :lo12:msg_args
+    mov     x2, #(msg_args_end - msg_args)
+    b       puts1
+cmd_err_open:
+    adrp    x1, msg_open_err
+    add     x1, x1, :lo12:msg_open_err
+    mov     x2, #(msg_open_err_end - msg_open_err)
+    b       puts1
+cmd_err_io:
+    adrp    x1, msg_io_err
+    add     x1, x1, :lo12:msg_io_err
+    mov     x2, #(msg_io_err_end - msg_io_err)
+    b       puts1
+cmd_unknown:
+    adrp    x1, msg_unknown
+    add     x1, x1, :lo12:msg_unknown
+    mov     x2, #(msg_unknown_end - msg_unknown)
+    b       puts1
+cmd_ret:
+    mov     x30, x28
+    ret
+
 // ---- доставка SIGSEGV в пользовательский обработчик ----
 // Обработчик печатает сообщение и завершает процесс со статусом 42;
 // родитель/kernel selftest видит код через wait/join.
@@ -1041,6 +1333,33 @@ msg_vfs_write_end:
 msg_vfs_ok:
     .ascii "user: VFS open/read/write/close/stat ok\n"
 msg_vfs_ok_end:
+msg_shell:
+    .ascii "\ninit: microkernel shell (help for commands)\n"
+msg_shell_end:
+msg_prompt:
+    .ascii "$ "
+msg_prompt_end:
+msg_nl:
+    .ascii "\n"
+msg_nl_end:
+msg_bs:
+    .ascii "\b \b"
+msg_bs_end:
+msg_usage:
+    .ascii "commands: help ls cat FILE write FILE TEXT rm FILE echo TEXT exit\n"
+msg_usage_end:
+msg_args:
+    .ascii "shell: missing argument\n"
+msg_args_end:
+msg_open_err:
+    .ascii "shell: cannot open file\n"
+msg_open_err_end:
+msg_io_err:
+    .ascii "shell: I/O error\n"
+msg_io_err_end:
+msg_unknown:
+    .ascii "shell: unknown command\n"
+msg_unknown_end:
 msg_signal:
     .ascii "user: SIGSEGV handler ran\n"
 msg_signal_end:

@@ -6,7 +6,13 @@
 use crate::config;
 use crate::drivers::uart::{Geni, Pl011};
 use crate::fdt::Fdt;
+use crate::sync::irq::{irq_restore, irq_save};
+use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+
+/// Сериализует доступ к RX FIFO между IRQ и резервным polling. Без этого
+/// два потребителя могут «украсть» байты друг у друга и потерять символы.
+static RX_LOCK: SpinLock<()> = SpinLock::new(());
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
@@ -195,15 +201,25 @@ pub fn rx_irq() -> Option<u32> {
     }
 }
 
+/// Аварийный/резервный опрос RX (например, если GIC не доставил IRQ).
+/// Возвращает число принятых байт.
+fn drain_rx() -> usize {
+    let d = irq_save();
+    let _g = RX_LOCK.lock();
+    let n = match kind() {
+        Kind::None => 0,
+        Kind::Pl011 => Pl011::new(base()).handle_irq(),
+        Kind::Geni => Geni::new(base()).handle_irq(),
+    };
+    irq_restore(d);
+    n
+}
+
+pub fn poll_rx() -> usize {
+    drain_rx()
+}
+
 /// Обработчик IRQ UART (регистрируется в `arch::irq`).
 pub fn irq_handler() {
-    match kind() {
-        Kind::None => {}
-        Kind::Pl011 => {
-            Pl011::new(base()).handle_irq();
-        }
-        Kind::Geni => {
-            Geni::new(base()).handle_irq();
-        }
-    }
+    drain_rx();
 }
