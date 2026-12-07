@@ -120,6 +120,11 @@ el1_sec_entry:
 5:  wfe
     b       5b
 
+// Конец кода, который исполняется вторичным ядром с выключенными кэшами.
+// Boot-CPU чистит этот диапазон (dc civac) перед PSCI CPU_ON.
+.global secondary_code_end
+secondary_code_end:
+
 .section .boot_stack, "aw", %nobits
 .balign 16
 .global __boot_stack_bottom

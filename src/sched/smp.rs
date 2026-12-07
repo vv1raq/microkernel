@@ -183,6 +183,26 @@ static BOOT_INFO: BootCell = BootCell(UnsafeCell::new([const { SecondaryBoot { s
 
 extern "C" {
     fn secondary_entry();
+    static secondary_code_end: u8;
+}
+
+/// Почистить кэш данных для кода/данных, которые будет исполнять вторичное
+/// ядро до включения MMU и кэшей. PSCI не делает это за нас: на реальном
+/// Cortex-A78/A55 грязные строки от boot-CPU могут дать stale-инструкции.
+fn clean_secondary_region(stack: usize, stack_top: usize) {
+    let start = secondary_entry as usize;
+    let end = unsafe { core::ptr::addr_of!(secondary_code_end) as usize };
+    crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
+    // Стек выделен и обнулён boot-CPU: его строки тоже нужно сбросить.
+    crate::arch::aarch64::cache::clean_inval_dcache_range(stack, stack_top);
+    // Образ ядра целиком (таблицы страниц и .data), чтобы вторичное ядро
+    // увидело согласованное состояние после включения кэшей.
+    let img = mmu::kernel_image();
+    crate::arch::aarch64::cache::clean_inval_dcache_range(img.start, img.end);
+    let span = pmm::bump_span();
+    if span.end > span.start {
+        crate::arch::aarch64::cache::clean_inval_dcache_range(span.start, span.end);
+    }
 }
 
 /// Поднять все вторичные ядра через PSCI CPU_ON. Возвращает число запущенных.
@@ -202,7 +222,8 @@ pub fn bring_up_secondaries() -> usize {
         info.stack_top = (stack + config::KERNEL_STACK_SIZE) as u64;
         info.cpu = id as u64;
         let addr = info as *const SecondaryBoot as usize;
-        // вторичное ядро читает структуру с выключенными кэшами
+        // вторичное ядро читает структуру и код с выключенными кэшами
+        clean_secondary_region(stack, stack + config::KERNEL_STACK_SIZE);
         crate::arch::aarch64::cache::clean_inval_dcache_range(addr, addr + core::mem::size_of::<SecondaryBoot>());
         let rc = psci_call(PSCI_CPU_ON_64, cpu_mpidr(id), secondary_entry as usize as u64, addr as u64);
         if rc != 0 {
@@ -226,7 +247,9 @@ pub fn bring_up_secondaries() -> usize {
 #[no_mangle]
 pub extern "C" fn secondary_main(info: &SecondaryBoot) -> ! {
     let id = info.cpu as usize;
-    mmu::enable_on_this_cpu(false);
+    // Кэши включаем с полной очисткой: boot-CPU уже почистил образ, но
+    // таблицы могли обновиться после последней очистки.
+    mmu::enable_on_this_cpu(true);
     let mpidr = cpu::mpidr() & gic::AFF_MASK;
     setup_cpu(id, mpidr);
     if !gic::init_cpu(id, mpidr) {
@@ -234,6 +257,7 @@ pub extern "C" fn secondary_main(info: &SecondaryBoot) -> ! {
     }
     gic::enable_percpu(id, timer::irq(), config::GIC_DEFAULT_PRIORITY);
     sched::init_cpu_idle(id, (info.stack_top as usize) - config::KERNEL_STACK_SIZE);
+    timer::ensure_freq();
     timer::init_cpu();
     cpu_state(id).online.store(true, Ordering::Release);
     sched::run_idle()

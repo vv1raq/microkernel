@@ -310,7 +310,9 @@ impl GicV3 {
 
     fn gicr(&self, cpu: usize) -> usize {
         assert!(cpu < self.cpu_count);
-        self.gicr_base + cpu * self.gicr_stride
+        let mapped = GICR_MAP[cpu].load(Ordering::Acquire);
+        let frame = if mapped == NO_FRAME { cpu } else { mapped };
+        self.gicr_base + frame * self.gicr_stride
     }
 
     fn sgi(&self, cpu: usize) -> usize {
@@ -537,6 +539,15 @@ static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// `GicV3::setup` уже выполнен (дистрибьютор сконфигурирован).
 static DIST_READY: AtomicBool = AtomicBool::new(false);
 
+const NO_FRAME: usize = usize::MAX;
+/// Логический CPU (индекс в DTB) → кадр GICR. На некоторых SoC порядок
+/// редистрибьюторов не совпадает с порядком `cpu@N`, поэтому кадр ищется по
+/// `GICR_TYPER.Affinity_Value`, а не по номеру.
+static GICR_MAP: [AtomicUsize; crate::config::MAX_CPUS] =
+    [const { AtomicUsize::new(NO_FRAME) }; crate::config::MAX_CPUS];
+static GICR_BASE: AtomicUsize = AtomicUsize::new(0);
+static GICR_STRIDE: AtomicUsize = AtomicUsize::new(0);
+
 fn with<R>(f: impl FnOnce(&mut GicV3) -> R) -> Option<R> {
     // Лок не IRQ-safe сам по себе: если прерваться под ним, обработчик
     // может попытаться взять его снова на этом же ядре.
@@ -566,18 +577,54 @@ pub fn init_distributor(gicd: usize, gicr: usize, cpu_count: usize) {
     // `gic_v4 = true` включает автоопределение шага кадров по
     // GICR_TYPER.VLPIS, как в arm-gic: 0x20000 для GICv3 и 0x40000 для
     // реализации с виртуальными LPI.
+    let stride = redistributor_window_size(gicr, true);
+    GICR_BASE.store(gicr, Ordering::Release);
+    GICR_STRIDE.store(stride, Ordering::Release);
+    for i in 0..crate::config::MAX_CPUS {
+        GICR_MAP[i].store(NO_FRAME, Ordering::Relaxed);
+    }
     let gic = unsafe { GicV3::new(gicd, gicr, cpu_count, true) };
     CPU_COUNT.store(cpu_count, Ordering::Relaxed);
     *GIC.lock() = Some(gic);
+}
+
+/// Найти кадр редистрибьютора по MPIDR текущего CPU и запомнить соответствие.
+/// Возвращает `false`, если affinity не найден (тогда используется линейный
+/// индекс — как в QEMU virt).
+pub fn bind_redistributor(cpu: usize, mpidr: u64) -> bool {
+    if cpu >= crate::config::MAX_CPUS {
+        return false;
+    }
+    let base = GICR_BASE.load(Ordering::Acquire);
+    let stride = GICR_STRIDE.load(Ordering::Acquire);
+    let count = CPU_COUNT.load(Ordering::Relaxed);
+    if base == 0 || stride == 0 {
+        return false;
+    }
+    let want = mpidr & AFF_MASK;
+    for frame in 0..count {
+        let typer = r64(base + frame * stride, gicr::TYPER);
+        let aff = (typer >> 32) & AFF_MASK;
+        if aff == want {
+            GICR_MAP[cpu].store(frame, Ordering::Release);
+            return true;
+        }
+    }
+    false
 }
 
 /// Инициализация редистрибьютора и CPU-интерфейса текущего ядра.
 ///
 /// `_mpidr` оставлен для совместимости API: `arm-gic` адресует
 /// редистрибьюторы линейным индексом `cpu`.
-pub fn init_cpu(cpu: usize, _mpidr: u64) -> bool {
+pub fn init_cpu(cpu: usize, mpidr: u64) -> bool {
     if cpu >= CPU_COUNT.load(Ordering::Relaxed) {
         return false;
+    }
+    // На реальном железе порядок GICR не обязан совпадать с DTB; привязка
+    // по affinity гарантирует, что SGI/PPI попадут в редистрибьютор этого ядра.
+    if !bind_redistributor(cpu, mpidr) && GICR_MAP[cpu].load(Ordering::Acquire) == NO_FRAME {
+        crate::kprintln!("gic: no GICR frame for CPU {} (mpidr {:#x}), using linear index", cpu, mpidr);
     }
     let d = irq_save();
     let ok = {

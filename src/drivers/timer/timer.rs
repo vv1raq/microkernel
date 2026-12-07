@@ -20,6 +20,20 @@ pub fn freq() -> u64 {
     f
 }
 
+/// Проверить CNTFRQ_EL0. Прошивка обязана его задать; если регистр равен
+/// нулю (некоторые загрузчики/эмуляторы), ставим безопасное значение 24 МГц,
+/// иначе расчёты тиков и `clock_gettime` делят на ноль.
+pub fn ensure_freq() -> u64 {
+    let mut f = freq();
+    if f == 0 {
+        let fallback = 24_000_000u64;
+        unsafe { asm!("msr cntfrq_el0, {}", in(reg) fallback, options(nostack)) };
+        f = freq();
+        crate::kprintln!("timer: CNTFRQ_EL0 was 0, using {} Hz", fallback);
+    }
+    f
+}
+
 #[inline]
 pub fn counter() -> u64 {
     let c: u64;

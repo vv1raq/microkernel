@@ -87,6 +87,11 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let started = sched::smp::bring_up_secondaries();
     kprintln!("SMP: {} secondary CPUs online", started);
 
+    let cntfrq = timer::ensure_freq();
+    if cntfrq == 0 {
+        panic!("CNTFRQ_EL0 is zero: timer unusable");
+    }
+    kprintln!("timer: CNTFRQ = {} Hz", cntfrq);
     timer::init_cpu();
     if sched::spawn("ktest", sched::selftest::ktest_main, 0, config::DEFAULT_PRIORITY).is_none() {
         panic!("cannot spawn ktest");
