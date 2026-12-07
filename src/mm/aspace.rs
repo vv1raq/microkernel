@@ -116,6 +116,10 @@ pub struct AddressSpace {
     /// Сколько анонимных страниц реально отображено (quota).
     pages: usize,
     page_limit: usize,
+    /// Лок таблиц этого адресного пространства. Глобальный `PT_LOCK`
+    /// остаётся только для общих таблиц ядра (map_device/init), поэтому
+    /// page fault'ы разных процессов больше не сериализуются.
+    lock: SpinLock<()>,
 }
 
 impl AddressSpace {
@@ -154,6 +158,7 @@ impl AddressSpace {
             nvma: 0,
             pages: 0,
             page_limit: config::MAX_PAGES_PER_PROC,
+            lock: SpinLock::new(()),
         })
     }
 
@@ -241,7 +246,7 @@ impl AddressSpace {
         if device {
             attr = (attr & !(0b111 << 2) & !(3 << 8)) | ATTR_IDX_DEVICE | SH_OUTER | UXN;
         }
-        let _g = PT_LOCK.lock();
+        let _g = self.lock.lock();
         let mut done = 0;
         let mut res = Ok(());
         while done < len {
@@ -304,7 +309,7 @@ impl AddressSpace {
             return Err(AspaceError::TooManyMappings);
         }
         {
-            let _g = PT_LOCK.lock();
+            let _g = self.lock.lock();
             let mut a = va;
             while a < end {
                 if let Some(d) = mmu::unmap_page(self.l0, a) {
@@ -326,7 +331,7 @@ impl AddressSpace {
             return Err(AspaceError::NoMemory);
         }
         let page = va & !(PAGE_SIZE - 1);
-        let _g = PT_LOCK.lock();
+        let _g = self.lock.lock();
         if mmu::translate(self.l0, page).is_some() {
             return Err(AspaceError::Permission); // страница уже есть — нарушение прав
         }
@@ -498,7 +503,7 @@ impl AddressSpace {
         }
 
         {
-            let _g = PT_LOCK.lock();
+            let _g = self.lock.lock();
             let mut a = va;
             while a < end {
                 // Меняем атрибуты уже отображённых страниц, сохраняя данные.
@@ -525,7 +530,7 @@ impl AddressSpace {
             return;
         }
         {
-            let _g = PT_LOCK.lock();
+            let _g = self.lock.lock();
             let l1 = self.l1 as *const u64;
             for i in config::KERNEL_L1_SLOTS..512 {
                 let e1 = unsafe { read_volatile(l1.add(i)) };
