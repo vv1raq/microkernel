@@ -26,6 +26,7 @@ pub mod lifecycle;
 pub mod proc;
 pub mod selftest;
 pub mod shm;
+pub mod signal;
 pub mod time;
 pub mod vfs;
 
@@ -193,6 +194,10 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_FSTAT => vfs::sys_fstat(a[0] as usize, a[1] as usize),
         abi::SYS_LSEEK => vfs::sys_lseek(a[0] as usize, a[1] as isize, a[2] as i32),
         abi::SYS_FUTEX => futex::syscall(a[0] as usize, a[1], a[2], a[3]),
+        abi::SYS_SIGNAL => proc::current()
+            .ok_or(abi::ESRCH)
+            .and_then(|pid| proc::with_sys(pid, |p| p.set_signal(a[0] as u32, a[1] as usize)))
+            .map(|h| h as isize),
         abi::SYS_YIELD => {
             crate::sched::yield_now();
             Ok(0)
@@ -220,6 +225,12 @@ pub extern "C" fn svc_dispatch(frame: &mut TrapFrame, vector: u64) {
         exception_dispatch(vector, frame);
     }
     let nr = frame.x[8];
+    if nr == abi::SYS_SIGRETURN {
+        // Восстанавливает регистры из пользовательского кадра, поэтому
+        // требует изменяемый TrapFrame и не идёт через общий dispatch.
+        signal::sigreturn(frame);
+        return;
+    }
     let args = [
         frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
     ];

@@ -157,8 +157,31 @@ pub const SYS_FUTEX: u64 = 98;
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
 
+// ---- сигналы и политика fault'ов ----
+/// `signal(signum, handler_va, flags) -> old_handler`.
+/// `handler = 0` — SIG_DFL (завершить процесс, статус 128+signum),
+/// `handler = 1` — SIG_IGN.
+pub const SYS_SIGNAL: u64 = 130;
+/// Возврат из обработчика сигнала (вызывается трамплином ядра).
+pub const SYS_SIGRETURN: u64 = 131;
+
+pub const SIGHUP: u32 = 1;
+pub const SIGINT: u32 = 2;
+pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGBUS: u32 = 7;
+pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9;
+pub const SIGSEGV: u32 = 11;
+pub const SIGTERM: u32 = 15;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
 // ---- прочее ----
-pub const SYS_YIELD: u64 = 124;
+/// `yield() -> 0`. Раньше совпадал с SYS_DEVICE_CREATE (124) — вынесен
+/// в свободный номер.
+pub const SYS_YIELD: u64 = 71;
 pub const SYS_EXIT: u64 = 93;
 
 // ---- errno (положительные значения; наружу отдаётся -errno) ----

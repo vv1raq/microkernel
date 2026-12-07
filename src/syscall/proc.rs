@@ -48,6 +48,10 @@ pub struct Process {
     brk: usize,
     /// Начало кучи (фиксируется при первом brk/sbrk).
     heap_start: usize,
+    /// Обработчики сигналов 1..31 (0 = SIG_DFL, 1 = SIG_IGN).
+    sig_handlers: [usize; 32],
+    /// Трамплин `sigreturn` замаплен в этом процессе.
+    sig_restorer: bool,
 }
 
 impl Process {
@@ -66,6 +70,8 @@ impl Process {
             fd_table: FdTable::new(),
             brk: 0,
             heap_start: 0,
+            sig_handlers: [0; 32],
+            sig_restorer: false,
         })
     }
 
@@ -517,6 +523,37 @@ impl Process {
     /// mprotect: изменить защиту памяти в диапазоне.
     pub fn mprotect(&mut self, va: usize, len: usize, prot: u32) -> SysResult<()> {
         self.asp.mprotect(va, len, prot).map_err(errno_from_asp)
+    }
+
+    /// Установить обработчик сигнала. Возвращает прежний.
+    pub fn set_signal(&mut self, sig: u32, handler: usize) -> SysResult<usize> {
+        if !(1..32).contains(&sig) || sig == abi::SIGKILL {
+            return Err(abi::EINVAL);
+        }
+        let old = self.sig_handlers[sig as usize];
+        self.sig_handlers[sig as usize] = handler;
+        Ok(old)
+    }
+
+    /// Обработчик сигнала (0 — SIG_DFL, 1 — SIG_IGN).
+    pub fn signal_handler(&self, sig: u32) -> usize {
+        self.sig_handlers.get(sig as usize).copied().unwrap_or(0)
+    }
+
+    /// Замапить трамплин `sigreturn` (RX), если его ещё нет.
+    pub fn ensure_sigrestorer(&mut self) -> SysResult<usize> {
+        if self.sig_restorer {
+            return Ok(super::signal::RESTORER_VA);
+        }
+        let va = super::signal::RESTORER_VA;
+        // W^X: страница RX, код пишем в обход прав.
+        self.asp
+            .map_anon(va, PAGE_SIZE, PROT_READ | PROT_EXEC)
+            .map_err(errno_from_asp)?;
+        self.write_user(va, super::signal::RESTORER_CODE)?;
+        self.sync_exec(va, super::signal::RESTORER_CODE.len());
+        self.sig_restorer = true;
+        Ok(va)
     }
 
     /// Создать guard-страницу (PROT_NONE) непосредственно под стеком.

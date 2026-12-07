@@ -64,6 +64,20 @@ pub fn run() -> bool {
         }
     }
 
+    // ---- SIGSEGV доставляется в обработчик (exit code 42) ----
+    match spawn(8) {
+        Ok((pid, tid)) => {
+            let code = sched::join(tid, 500);
+            check!(ok, code == Some(42), "SIGSEGV delivered to user handler");
+            check!(ok, proc::with(pid, |_| ()).is_err(), "signalled process reaped");
+            sched::reap(tid);
+        }
+        Err(e) => {
+            kprintln!("  [FAIL] spawn signalled EL0 process (errno {})", e);
+            ok = false;
+        }
+    }
+
     let (_, free1) = pmm::stats();
     check!(ok, free1 == free0, "no page leak after EL0 tests");
     check!(ok, object::live_count() == objs0, "no object leak after EL0 tests");

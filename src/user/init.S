@@ -24,6 +24,8 @@ __user_init_start:
     b.eq    child_spin
     cmp     x19, #7
     b.eq    child_guard
+    cmp     x19, #8
+    b.eq    signal_test
 
     // ---- stack demand paging ----
     mov     x9, sp
@@ -908,6 +910,36 @@ fstat_ok:
     svc     #0
     b       fail
 
+// ---- доставка SIGSEGV в пользовательский обработчик ----
+// Обработчик печатает сообщение и завершает процесс со статусом 42;
+// родитель/kernel selftest видит код через wait/join.
+signal_test:
+    mov     x0, #11                 // SIGSEGV
+    adrp    x1, sig_handler
+    add     x1, x1, :lo12:sig_handler
+    mov     x2, #0
+    mov     x8, #130                // SYS_SIGNAL
+    svc     #0
+    cmp     x0, #0
+    b.lt    fail
+    // Обращение к заведомо неотображённому адресу.
+    mov     x9, #0
+    ldr     w10, [x9]
+    // Сюда вернуться не должны.
+    b       fail
+
+sig_handler:
+    mov     x0, #1
+    adrp    x1, msg_signal
+    add     x1, x1, :lo12:msg_signal
+    mov     x2, #(msg_signal_end - msg_signal)
+    mov     x8, #70                 // SYS_WRITE
+    svc     #0
+    mov     x0, #42
+    mov     x8, #93                 // SYS_EXIT
+    svc     #0
+1:  b       1b
+
 fault_test:
     // USER_STACK_TOP = USER_VA_BASE (64 GiB) + 4 GiB, VMA нет:
     // ядро должно убить процесс.
@@ -1009,6 +1041,9 @@ msg_vfs_write_end:
 msg_vfs_ok:
     .ascii "user: VFS open/read/write/close/stat ok\n"
 msg_vfs_ok_end:
+msg_signal:
+    .ascii "user: SIGSEGV handler ran\n"
+msg_signal_end:
 msg_fail:
     .ascii "user: FAILED\n"
 msg_fail_end:
