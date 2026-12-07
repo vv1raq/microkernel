@@ -93,11 +93,14 @@ impl Pmm {
 }
 
 /// `mem` — RAM, `reserved` — всё, что нельзя выдавать (DTB, initrd, ядро,
-/// memreserve, reserved-memory включая no-map).
-pub fn init(mem: &[Range], reserved: &[Range]) {
+/// memreserve, reserved-memory включая no-map). Возвращает `false`, если
+/// список диапазонов переполнился (часть памяти потеряна — безопасно, но
+/// диагностика важна для 8-GiB устройств).
+pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
     let mut p = PMM.lock();
     p.n = 0;
     let mut n = 0;
+    let mut ok = true;
     // Запомнить исходные диапазоны RAM (page-aligned наружу).
     p.ram_n = 0;
     let mut rn = 0;
@@ -106,17 +109,23 @@ pub fn init(mem: &[Range], reserved: &[Range]) {
             range::align_down(r.start, PAGE_SIZE),
             align_up(r.end, PAGE_SIZE),
         );
-        range::push(&mut p.ram, &mut rn, rr);
+        if !range::push(&mut p.ram, &mut rn, rr) {
+            ok = false;
+        }
     }
     p.ram_n = rn;
     for r in mem {
         let r = range::page_align_inward(*r);
-        range::push(&mut p.ranges, &mut n, r);
+        if !range::push(&mut p.ranges, &mut n, r) {
+            ok = false;
+        }
     }
     for r in reserved {
         let s = range::align_down(r.start, PAGE_SIZE);
         let e = align_up(r.end, PAGE_SIZE);
-        range::exclude(&mut p.ranges, &mut n, s, e);
+        if range::exclude(&mut p.ranges, &mut n, s, e) {
+            ok = false;
+        }
     }
     range::sort(&mut p.ranges[..n]);
     p.n = n;
@@ -129,6 +138,7 @@ pub fn init(mem: &[Range], reserved: &[Range]) {
         total += p.ranges[i].len() / PAGE_SIZE;
     }
     p.total_pages = total;
+    ok
 }
 
 fn zero(pa: usize, pages: usize) {

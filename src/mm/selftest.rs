@@ -34,6 +34,25 @@ pub fn run() -> bool {
     let (_, free1) = pmm::stats();
     check!(ok, free0 == free1, "pmm: no leak after alloc/free");
 
+    // --- >4 GiB: адресация и слияние диапазонов из DTB ---
+    check!(
+        ok,
+        config::USER_VA_BASE > 4 * 1024 * 1024 * 1024usize
+            && mmu::ADDR_MASK as usize >= 8 * 1024 * 1024 * 1024usize,
+        "identity window and PTE mask cover >4 GiB"
+    );
+    let mut big = [
+        super::range::Range::new(0x8000_0000, 0x1_0000_0000),
+        super::range::Range::new(0x1_0000_0000, 0x2_0000_0000),
+        super::range::Range::new(0x2_0000_0000, 0x2_4000_0000),
+    ];
+    let bn = super::range::merge(&mut big, 3);
+    check!(
+        ok,
+        bn == 1 && big[0].start == 0x8000_0000 && big[0].end == 0x2_4000_0000,
+        "merge 6 GiB memory ranges"
+    );
+
     // --- MMU: права ядра ---
     let l0 = mmu::kernel_l0();
     let img = mmu::kernel_image();

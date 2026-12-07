@@ -248,6 +248,12 @@ pub fn tlb_flush_asid(asid: u16) {
 /// Построить таблицы ядра. `ram` — отображаемая RAM (без no-map регионов),
 /// `devices` — MMIO, нужное сразу (например консоль).
 pub fn init(ram: &[Range], devices: &[Range]) -> Result<(), MapError> {
+    // 6–8 GiB RAM на SM6375 всё ещё должна помещаться в identity-окно.
+    for r in ram.iter().chain(devices.iter()) {
+        if r.end > config::USER_VA_BASE || r.end <= r.start {
+            return Err(MapError::OutOfRange);
+        }
+    }
     let _g = PT_LOCK.lock();
     let l0 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     let l1 = pmm::alloc_page().ok_or(MapError::NoMemory)?;

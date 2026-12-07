@@ -8,6 +8,32 @@ use crate::config;
 use crate::fdt::{Fdt, Region};
 use range::{align_down, align_up, push, Range};
 
+/// Проверить карту физической памяти до построения таблиц.
+/// * адреса не переполняются и лежат ниже identity-окна ядра;
+/// * диапазоны RAM не пересекаются (их можно слить);
+/// * MMIO/reserved не попадают в пользовательское окно.
+fn validate_map(mem: &mut [Range], reserved: &[Range]) -> Result<(), &'static str> {
+    let mut total: u64 = 0;
+    for r in mem.iter() {
+        if r.end <= r.start {
+            return Err("memory region with invalid size");
+        }
+        if r.start >= config::USER_VA_BASE || r.end > config::USER_VA_BASE {
+            return Err("RAM outside kernel identity window (raise USER_VA_BASE)");
+        }
+        total = total.saturating_add((r.end - r.start) as u64);
+    }
+    if total == 0 {
+        return Err("zero-sized RAM");
+    }
+    for r in reserved {
+        if r.end < r.start {
+            return Err("reserved region with invalid size");
+        }
+    }
+    Ok(())
+}
+
 /// Полная инициализация памяти: PMM -> таблицы ядра -> включение MMU.
 pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     let z = Range::default();
@@ -43,8 +69,16 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     if nm == 0 {
         return Err("no RAM described");
     }
+    // 6–8 GiB RAM на SM6375: DTB может описывать несколько регионов,
+    // пересекаться с reserved-memory и выходить за 4 GiB. Проверить это до
+    // PMM/MMU, иначе ошибка проявится паникой на таблицах страниц.
+    validate_map(&mut mem[..nm], &rsv[..nr])?;
+    nm = range::merge(&mut mem[..nm], nm);
+
     push(&mut rsv, &mut nr, mmu::kernel_image());
-    pmm::init(&mem[..nm], &rsv[..nr]);
+    if !pmm::init(&mem[..nm], &rsv[..nr]) {
+        return Err("PMM range table overflow (too many memory/reserved regions)");
+    }
 
     // отображаемая RAM = RAM минус no-map
     let mut ram = mem;

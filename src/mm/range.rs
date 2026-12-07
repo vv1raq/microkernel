@@ -88,6 +88,28 @@ pub fn sort(list: &mut [Range]) {
     }
 }
 
+/// Слить перекрывающиеся/смежные диапазоны. Возвращает новый размер.
+/// Нужен для DTB, где `/memory` может быть описан несколькими узлами.
+pub fn merge(list: &mut [Range], n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    sort(&mut list[..n]);
+    let mut out = 1;
+    for i in 1..n {
+        let r = list[i];
+        if r.start <= list[out - 1].end {
+            if r.end > list[out - 1].end {
+                list[out - 1].end = r.end;
+            }
+        } else {
+            list[out] = r;
+            out += 1;
+        }
+    }
+    out
+}
+
 pub fn page_align_inward(r: Range) -> Range {
     Range { start: align_up(r.start, PAGE_SIZE), end: align_down(r.end, PAGE_SIZE) }
 }
