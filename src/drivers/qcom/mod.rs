@@ -5,13 +5,17 @@
 //! базовые операции (gate/reset/enable). Дальше эти операции используют UFS,
 //! GENI, USB, MDSS и т.д.
 
+pub mod audio;
+pub mod camera;
 pub mod clock;
 pub mod cpufreq;
 pub mod display;
 pub mod dma;
 pub mod geni_bus;
+pub mod gpu;
 pub mod idle;
 pub mod iommu;
+pub mod modem;
 pub mod mailbox;
 pub mod nvmem;
 pub mod phy;
@@ -23,6 +27,7 @@ pub mod spmi;
 pub mod thermal;
 pub mod touch;
 pub mod usb;
+pub mod wifi;
 
 use crate::fdt::Fdt;
 
@@ -50,5 +55,10 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     n += thermal::probe(fdt);
     n += cpufreq::probe(fdt);
     n += idle::probe(fdt);
+    n += wifi::probe(fdt);
+    n += audio::probe(fdt);
+    n += camera::probe(fdt);
+    n += gpu::probe(fdt);
+    n += modem::probe(fdt);
     n
 }
