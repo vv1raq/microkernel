@@ -31,9 +31,14 @@ const SE_GENI_M_CMD0: usize = 0x600;
 const SE_GENI_M_CMD_CTRL_REG: usize = 0x604;
 const SE_GENI_M_IRQ_STATUS: usize = 0x610;
 const SE_GENI_M_IRQ_CLEAR: usize = 0x618;
+const SE_GENI_S_CMD0: usize = 0x630;
 const SE_GENI_S_CMD_CTRL_REG: usize = 0x634;
+const SE_GENI_S_IRQ_STATUS: usize = 0x640;
+const SE_GENI_S_IRQ_EN: usize = 0x644;
 const SE_GENI_S_IRQ_CLEAR: usize = 0x648;
 const SE_GENI_TX_FIFO: usize = 0x700;
+const SE_GENI_RX_FIFO: usize = 0x780;
+const SE_GENI_RX_FIFO_STATUS: usize = 0x804;
 const SE_GENI_TX_WATERMARK_REG: usize = 0x80c;
 const SE_GENI_RX_WATERMARK_REG: usize = 0x810;
 const SE_GENI_RX_RFR_WATERMARK_REG: usize = 0x814;
@@ -49,8 +54,11 @@ const S_GENI_CMD_ABORT: u32 = 1 << 1;
 const M_CMD_ABORT_EN: u32 = 1 << 5;
 const S_CMD_ABORT_EN: u32 = 1 << 5;
 const M_TX_FIFO_WATERMARK_EN: u32 = 1 << 30;
+const S_RX_FIFO_WATERMARK_EN: u32 = 1 << 27;
+const S_RX_FIFO_LAST_EN: u32 = 1 << 26;
 const M_OPCODE_SHFT: u32 = 27;
 const UART_START_TX: u32 = 1;
+const UART_START_READ: u32 = 2;
 const UART_CTS_MASK: u32 = 1 << 1;
 const FORCE_DEFAULT: u32 = 1 << 0;
 const DEFAULT_CGC_EN: u32 = 0x7f;
@@ -197,5 +205,46 @@ impl Geni {
         }
         self.wait_set(SE_GENI_M_IRQ_STATUS, M_CMD_DONE_EN);
         self.w(SE_GENI_M_IRQ_CLEAR, M_CMD_DONE_EN);
+    }
+
+    /// Разрешить приём по прерыванию. GENI UART в FIFO-режиме принимает
+    /// непрерывно: достаточно запустить READ-команду и включить watermark IRQ.
+    pub fn enable_rx_irq(&self) {
+        self.w(SE_GENI_RX_WATERMARK_REG, 1);
+        self.w(SE_GENI_RX_RFR_WATERMARK_REG, DEF_FIFO_DEPTH_WORDS - 2);
+        self.w(SE_GENI_S_IRQ_CLEAR, 0xffff_ffff);
+        self.w(SE_GENI_S_IRQ_EN, self.r(SE_GENI_S_IRQ_EN) | S_RX_FIFO_WATERMARK_EN);
+        // Запуск непрерывного чтения.
+        self.w(SE_GENI_S_CMD0, UART_START_READ << M_OPCODE_SHFT);
+    }
+
+    pub fn disable_rx_irq(&self) {
+        self.w(SE_GENI_S_IRQ_EN, self.r(SE_GENI_S_IRQ_EN) & !S_RX_FIFO_WATERMARK_EN);
+        self.w(SE_GENI_S_CMD_CTRL_REG, S_GENI_CMD_ABORT);
+        self.w(SE_GENI_S_IRQ_CLEAR, 0xffff_ffff);
+    }
+
+    /// Обработчик IRQ: забрать слова из RX FIFO. Возвращает число байт.
+    /// Раскладка байт в слове: младший байт — первый (как в TX packing).
+    pub fn handle_irq(&self) -> usize {
+        let status = self.r(SE_GENI_S_IRQ_STATUS);
+        if status == 0 {
+            return 0;
+        }
+        let words = (self.r(SE_GENI_RX_FIFO_STATUS) & 0x1ff) as usize;
+        let mut n = 0;
+        for _ in 0..words.min(64) {
+            let w = self.r(SE_GENI_RX_FIFO);
+            for k in 0..4 {
+                crate::console::input::push((w >> (8 * k)) as u8);
+                n += 1;
+            }
+        }
+        self.w(SE_GENI_S_IRQ_CLEAR, status);
+        // При ошибке/переполнении перезапускаем READ-команду.
+        if status & S_RX_FIFO_LAST_EN != 0 {
+            self.w(SE_GENI_S_CMD0, UART_START_READ << M_OPCODE_SHFT);
+        }
+        n
     }
 }

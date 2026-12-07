@@ -75,6 +75,12 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         panic!("GIC redistributor for boot CPU not found");
     }
     gic::enable_percpu(cpu, timer::irq(), config::GIC_DEFAULT_PRIORITY);
+    // UART RX: обработчик забирает байты из FIFO в кольцевой буфер консоли.
+    if let Some(irq) = console::uart::init_rx(fdt.as_ref()) {
+        arch::aarch64::irq::register(irq, console::uart::irq_handler);
+        gic::enable_spi(irq, config::GIC_DEFAULT_PRIORITY, sched::smp::cpu_mpidr(cpu));
+        kprintln!("UART RX ready on IRQ {}", irq);
+    }
     sched::init_cpu_idle(cpu, 0);
     kprintln!("GICv3 up, timer IRQ {}, {} CPUs described", timer::irq(), sched::smp::cpu_count());
 

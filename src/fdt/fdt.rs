@@ -376,6 +376,25 @@ impl Fdt {
         r
     }
 
+    /// Первый INTID из `interrupts` узла с заданным compatible.
+    /// Формат GIC: `<type number flags>`, type 0 = SPI (INTID 32+n),
+    /// type 1 = PPI (INTID 16+n).
+    pub fn interrupt_for_compatible(&self, compat: &str) -> Option<u32> {
+        let mut r = None;
+        self.walk(|n| {
+            if n.has_compatible(compat) {
+                if let Some(p) = n.prop("interrupts") {
+                    if let (Some(t), Some(num)) = (be32(p, 0), be32(p, 4)) {
+                        r = Some(if t == 1 { 16 + num } else { 32 + num });
+                    }
+                }
+                return false;
+            }
+            true
+        });
+        r
+    }
+
     /// (GICD base, GICD size, GICR base, GICR size).
     pub fn gic_v3(&self) -> Option<(u64, u64, u64, u64)> {
         let mut r = None;

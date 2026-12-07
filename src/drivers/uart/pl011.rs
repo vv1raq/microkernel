@@ -13,6 +13,13 @@ const ICR: usize = 0x44;
 const FR_RXFE: u32 = 1 << 4;
 const FR_TXFF: u32 = 1 << 5;
 
+const INT_RX: u32 = 1 << 4;
+const INT_RT: u32 = 1 << 6;
+const INT_FE: u32 = 1 << 7;
+const INT_PE: u32 = 1 << 8;
+const INT_BE: u32 = 1 << 9;
+const INT_OE: u32 = 1 << 10;
+
 #[derive(Clone, Copy)]
 pub struct Pl011 {
     base: usize,
@@ -59,5 +66,36 @@ impl Pl011 {
         } else {
             Some(self.read(DR) as u8)
         }
+    }
+
+    /// Разрешить прерывание по приёму (RX + receive timeout).
+    pub fn enable_rx_irq(&self) {
+        // Сбросить старые события и включить только RX/RT.
+        self.write(ICR, 0x7ff);
+        self.write(IMSC, INT_RX | INT_RT);
+    }
+
+    pub fn disable_rx_irq(&self) {
+        self.write(IMSC, 0);
+        self.write(ICR, 0x7ff);
+    }
+
+    /// Обработчик IRQ: вычитать FIFO и очистить все причины.
+    /// Возвращает число принятых байт.
+    pub fn handle_irq(&self) -> usize {
+        let mut n = 0;
+        // PL011 FIFO может содержать до 16/32 байт; читаем до опустошения.
+        for _ in 0..64 {
+            match self.try_getc() {
+                Some(b) => {
+                    crate::console::input::push(b);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        // RX, RT, framing/parity/overrun errors — снять все.
+        self.write(ICR, 0x7ff);
+        n
     }
 }

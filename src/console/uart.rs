@@ -6,7 +6,7 @@
 use crate::config;
 use crate::drivers::uart::{Geni, Pl011};
 use crate::fdt::Fdt;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
@@ -19,6 +19,7 @@ enum Kind {
 static KIND: AtomicU8 = AtomicU8::new(Kind::None as u8);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
+static RX_IRQ: AtomicU32 = AtomicU32::new(0);
 
 fn kind() -> Kind {
     match KIND.load(Ordering::Acquire) {
@@ -147,5 +148,62 @@ pub fn write_bytes(bytes: &[u8]) {
             }
         }
         Kind::Geni => geni_write(&Geni::new(base()), bytes),
+    }
+}
+
+/// Включить приём по прерыванию. Возвращает INTID, который нужно разрешить
+/// в GIC, либо `None`, если UART или его IRQ в DTB отсутствуют.
+pub fn init_rx(fdt: Option<&Fdt>) -> Option<u32> {
+    let fdt = fdt?;
+    let (k, compat) = match kind() {
+        Kind::Pl011 => (Kind::Pl011, "arm,pl011"),
+        Kind::Geni => {
+            let mut found = "";
+            for c in [
+                "qcom,msm-geni-console",
+                "qcom,geni-debug-uart",
+                "qcom,geni-uart",
+                "qcom,msm-geni-serial-hs",
+            ] {
+                if find(fdt, c).is_some() {
+                    found = c;
+                    break;
+                }
+            }
+            (Kind::Geni, found)
+        }
+        Kind::None => return None,
+    };
+    if compat.is_empty() {
+        return None;
+    }
+    let irq = fdt.interrupt_for_compatible(compat)?;
+    match k {
+        Kind::Pl011 => Pl011::new(base()).enable_rx_irq(),
+        Kind::Geni => Geni::new(base()).enable_rx_irq(),
+        Kind::None => return None,
+    }
+    RX_IRQ.store(irq, Ordering::Release);
+    Some(irq)
+}
+
+/// INTID, на котором включён приём (0 — приём не настроен).
+pub fn rx_irq() -> Option<u32> {
+    match RX_IRQ.load(Ordering::Acquire) {
+        0 => None,
+        v => Some(v),
+    }
+}
+
+/// Обработчик IRQ UART (регистрируется в `arch::irq`).
+pub fn irq_handler() {
+    match kind() {
+        Kind::None => {}
+        Kind::Pl011 => {
+            Pl011::new(base()).handle_irq();
+        }
+        Kind::Geni => {
+            Geni::new(base()).handle_irq();
+        }
     }
 }
