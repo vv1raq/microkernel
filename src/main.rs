@@ -48,6 +48,11 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let ndev = drivers::registry::discover(fdt.as_ref());
     let (ndrv, _) = drivers::registry::counts();
     kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
+    // virtio-blk нужен до ФС/init: QEMU без -drive просто не найдёт block.
+    if drivers::block::init(fdt.as_ref()) {
+        drivers::block::selftest();
+    }
+    drivers::ufs::init();
 
     // Watchdog APPS на реальном SM6375 перезагружает устройство, если его не
     // отключить/не кормить. На QEMU virt узла нет — вызов безопасен.
