@@ -42,6 +42,50 @@ pub struct PanelInfo {
     pub name: &'static str,
 }
 
+#[derive(Clone, Copy)]
+pub struct PanelCmd {
+    pub dtype: u8,
+    pub last: bool,
+    pub vc: u8,
+    pub ack: bool,
+    pub wait_ms: u16,
+    pub off: u16,
+    pub len: u16,
+}
+
+const MAX_CMDS: usize = 128;
+const MAX_CMDBUF: usize = 4096;
+
+pub struct PanelSequence {
+    pub buf: [u8; MAX_CMDBUF],
+    pub cmds: [PanelCmd; MAX_CMDS],
+    pub n: usize,
+    pub total: usize,
+}
+
+const EMPTY_CMD: PanelCmd = PanelCmd {
+    dtype: 0,
+    last: false,
+    vc: 0,
+    ack: false,
+    wait_ms: 0,
+    off: 0,
+    len: 0,
+};
+
+static ON_SEQ: SpinLock<PanelSequence> = SpinLock::new(PanelSequence {
+    buf: [0; MAX_CMDBUF],
+    cmds: [EMPTY_CMD; MAX_CMDS],
+    n: 0,
+    total: 0,
+});
+static OFF_SEQ: SpinLock<PanelSequence> = SpinLock::new(PanelSequence {
+    buf: [0; MAX_CMDBUF],
+    cmds: [EMPTY_CMD; MAX_CMDS],
+    n: 0,
+    total: 0,
+});
+
 const MAX: usize = 8;
 static BLOCKS: SpinLock<[Option<DisplayBlock>; MAX]> = SpinLock::new([None; MAX]);
 static FB: SpinLock<Option<Framebuffer>> = SpinLock::new(None);
@@ -49,6 +93,59 @@ static PANEL: SpinLock<Option<&'static str>> = SpinLock::new(None);
 static PANEL_INFO: SpinLock<Option<PanelInfo>> = SpinLock::new(None);
 static DISPCC: SpinLock<Option<Mmio>> = SpinLock::new(None);
 static POWERED: SpinLock<bool> = SpinLock::new(false);
+
+/// Parse the Android/techpack panel command blob:
+/// `[dtype, last, vc, ack, wait_lo, wait_hi, len, payload...]`.
+fn parse_sequence(blob: &[u8], out: &mut PanelSequence) -> usize {
+    out.n = 0;
+    out.total = 0;
+    let mut off = 0usize;
+    while off + 7 <= blob.len() && out.n < MAX_CMDS {
+        let plen = blob[off + 6] as usize;
+        if off + 7 + plen > blob.len() || out.total + plen > MAX_CMDBUF {
+            break;
+        }
+        let dst = out.total;
+        out.buf[dst..dst + plen].copy_from_slice(&blob[off + 7..off + 7 + plen]);
+        out.cmds[out.n] = PanelCmd {
+            dtype: blob[off],
+            last: blob[off + 1] != 0,
+            vc: blob[off + 2],
+            ack: blob[off + 3] != 0,
+            wait_ms: u16::from_le_bytes([blob[off + 4], blob[off + 5]]),
+            off: dst as u16,
+            len: plen as u16,
+        };
+        out.n += 1;
+        out.total += plen;
+        off += 7 + plen;
+    }
+    out.n
+}
+
+fn parse_panel_sequences(fdt: &Fdt) {
+    let mut on: Option<&'static [u8]> = None;
+    let mut off: Option<&'static [u8]> = None;
+    fdt.walk(|n| {
+        if on.is_none() {
+            on = n.prop("qcom,mdss-dsi-on-command");
+        }
+        if off.is_none() {
+            off = n.prop("qcom,mdss-dsi-pre-off-command");
+        }
+        on.is_none() || off.is_none()
+    });
+    let mut on_seq = ON_SEQ.lock();
+    if let Some(b) = on {
+        parse_sequence(b, &mut on_seq);
+    }
+    drop(on_seq);
+    let mut off_seq = OFF_SEQ.lock();
+    if let Some(b) = off {
+        parse_sequence(b, &mut off_seq);
+    }
+    drop(off_seq);
+}
 
 pub fn probe(fdt: &Fdt) -> usize {
     let mut blocks = [None; MAX];
@@ -123,7 +220,56 @@ pub fn probe(fdt: &Fdt) -> usize {
     *PANEL.lock() = panel;
     *PANEL_INFO.lock() = Some(pinfo);
     *DISPCC.lock() = dispcc;
+    parse_panel_sequences(fdt);
+    let (on_n, on_bytes) = {
+        let s = ON_SEQ.lock();
+        (s.n, s.total)
+    };
+    let off_n = OFF_SEQ.lock().n;
+    if on_n != 0 {
+        crate::kprintln!(
+            "display: panel on-sequence {} cmds / {} bytes, off {} cmds",
+            on_n,
+            on_bytes,
+            off_n
+        );
+    }
     n
+}
+
+pub fn panel_on_commands() -> usize {
+    ON_SEQ.lock().n
+}
+
+pub fn panel_off_commands() -> usize {
+    OFF_SEQ.lock().n
+}
+
+/// Return metadata for one parsed panel command.
+pub fn panel_on_command(index: usize) -> Option<PanelCmd> {
+    let s = ON_SEQ.lock();
+    if index >= s.n {
+        return None;
+    }
+    Some(s.cmds[index])
+}
+
+pub fn panel_on_payload(cmd: &PanelCmd) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let s = ON_SEQ.lock();
+    let n = (cmd.len as usize).min(out.len());
+    out[..n].copy_from_slice(&s.buf[cmd.off as usize..cmd.off as usize + n]);
+    out
+}
+
+/// DSI host revision (diagnostic).
+pub fn dsi_host_revision() -> Option<u32> {
+    BLOCKS
+        .lock()
+        .iter()
+        .flatten()
+        .find(|b| b.kind == DisplayKind::DsiCtrl)
+        .map(|b| b.mmio.r32(0))
 }
 
 /// Enable MDSS dispcc branches, MDSS GDSC, deassert the display reset and

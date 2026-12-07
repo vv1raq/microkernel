@@ -30,7 +30,7 @@ were read and the resources were registered; a full stack is marked separately.
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
 | UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, GCC branch clocks/GDSC/reset, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE, retries/recovery, ICE capability probe, EXT2 block backend |
 | GPT/rootfs | `drivers/block`, `tools/mkrootfs.sh` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition, `make rootfs` image build |
-| Display MDSS/DSI/panel | `qcom/display.rs` | dispcc branches/GDSC/reset, panel AVDD and panel info, MDSS/DSI PHY revision; simplefb; full SDE modeset not yet |
+| Display MDSS/DSI/panel | `qcom/display.rs` | dispcc branches/GDSC/reset, panel AVDD/info, MDSS/DSI revisions, parsed panel on/off command sequences; command send/SDE modeset still blocked on DSI host+SMMU |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
 | EPSS cpufreq | `qcom/cpufreq.rs` | probe |
@@ -56,8 +56,9 @@ were read and the resources were registered; a full stack is marked separately.
    GPI DMA and real SPMI/RPMh transactions.
 3. **SPMI/RPMh transactions** — real regulators and PON.
 4. **MDSS clocks/regulators/SMMU + panel init** — display. Power/clock/
-   GDSC/reset and panel AVDD are implemented; DSI host command transport,
-   panel on-sequence/DSC, SDE pipe and backlight DCS remain.
+   GDSC/reset, panel AVDD and panel on/off-sequence parsing are implemented;
+   DSI host command transport/SMMU, DSI PHY PLL/timing, SDE pipe and backlight
+   DCS remain.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
 7. **SMMU mapping and interconnect** — DMA and performance.
