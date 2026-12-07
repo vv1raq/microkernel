@@ -59,6 +59,33 @@ qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -smp 8 \
 автоматически использует `splash_region` из DTB. Если изображение смещено,
 задайте stride в bootargs: `fbcon=1080x2400-32@0x85200000,4352`.
 
+## Rootfs на GPT/EXT2
+
+Ядро разбирает GPT и выбирает раздел по bootarg:
+
+```
+root=PARTLABEL=rootfs
+```
+
+Если bootarg нет, ищется `rootfs`, затем `linux`, затем `userdata`.
+EXT2 монтируется с выбранного раздела; чужой раздел (f2fs/ext4) **не
+форматируется** — при отсутствии EXT2-магии монтирование просто не
+происходит.
+
+Проверка в QEMU:
+
+```bash
+# 16 MiB EXT2 в GPT-разделе rootfs
+mke2fs -q -t ext2 -b 4096 -F part.img
+sgdisk -n 1:2048:34815 -c 1:rootfs disk.img
+dd if=part.img of=disk.img bs=512 seek=2048 conv=notrunc
+qemu-system-aarch64 ... -drive if=none,file=disk.img,format=raw,id=hd0 \
+  -device virtio-blk-device,drive=hd0 -append 'root=PARTLABEL=rootfs'
+```
+
+Ожидаемо: `block: rootfs partition 1 'rootfs' ...`,
+`ext2: mounted ...`, файлы из раздела видны в shell.
+
 ## Загрузочный образ SM6375
 
 ```bash

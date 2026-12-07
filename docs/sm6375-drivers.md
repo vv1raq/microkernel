@@ -29,6 +29,7 @@
 | UART GENI | `drivers/uart/geni.rs` | TX/RX/IRQ |
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
 | UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE, block backend для EXT2 |
+| GPT/rootfs | `drivers/block` | выбор `root=PARTLABEL=rootfs`, безопасное монтирование EXT2 без форматирования чужого раздела |
 | Display MDSS/DSI/panel | `qcom/display.rs` | probe + simplefb (если есть) |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; нет gadget/host |
 | TSENS | `qcom/thermal.rs` | probe |
