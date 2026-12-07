@@ -5,11 +5,30 @@ OBJCOPY  ?= $(shell find $$(rustc --print sysroot) -name llvm-objcopy 2>/dev/nul
 QEMU     ?= qemu-system-aarch64
 QEMU_COMMON := -cpu cortex-a72 -smp 8 -m 512M -kernel $(BIN)
 
+# --- Android boot image (SM6375/veux) ---
+PYTHON       ?= python3
+MKBOOTIMG    := tools/mkbootimg/mkbootimg.py
+UNPACK_BOOT  := tools/mkbootimg/unpack_bootimg.py
+# Ядро Linux arm64 Image загружается по 0x80000000 с text_offset 0x80000.
+SM6375_LOAD_BASE ?= 0x80080000
+STOCK_BOOT   ?= stock-boot.img
+BOOT_OUT     ?= boot-sm6375.img
+BOOT_HEADER  ?= 3
+BOOT_OS_VER  ?= 11.0.0
+BOOT_PATCH   ?= 2024-12
+STOCK_DIR    ?= stock-boot
+RAMDISK      ?= $(STOCK_DIR)/ramdisk
+BOOT_ARGS    ?=
+
+# --- QEMU disk (virtio-mmio) ---
+QEMU_DISK    ?= disk.img
+QEMU_DISK_SZ ?= 16M
+
 ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk
 
 build:
 	cargo build --release
@@ -18,11 +37,44 @@ build:
 run: build
 	$(QEMU) -machine virt,gic-version=3 $(QEMU_COMMON) -nographic
 
+# virtio-mmio disk: удобно для тестов блочного слоя и простой ФС.
+run-disk: build disk
+	$(QEMU) -machine virt,gic-version=3 $(QEMU_COMMON) \
+		-drive if=none,file=$(QEMU_DISK),format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 -nographic
+
 run-el2: build
 	$(QEMU) -machine virt,gic-version=3,virtualization=on $(QEMU_COMMON) -nographic
+
+# Разобрать stock boot.img (ramdisk нужен для пересборки).
+unpack-boot: $(STOCK_BOOT)
+	$(PYTHON) $(UNPACK_BOOT) --boot_img $(STOCK_BOOT) --out $(STOCK_DIR)
+
+# Упаковать kernel.bin в boot.img с заголовком v3.
+# Сборка делается отдельным make с LOAD_BASE, чтобы не менять QEMU-образ.
+bootimg:
+	$(MAKE) build LOAD_BASE=$(SM6375_LOAD_BASE)
+	@if [ ! -f "$(RAMDISK)" ]; then \
+		echo "bootimg: нет ramdisk $(RAMDISK)."; \
+		echo "Сначала: make unpack-boot STOCK_BOOT=stock-boot.img"; \
+		exit 1; \
+	fi
+	$(PYTHON) $(MKBOOTIMG) --header_version $(BOOT_HEADER) \
+		--kernel $(BIN) --ramdisk $(RAMDISK) \
+		$(if $(BOOT_ARGS),--cmdline "$(BOOT_ARGS)",) \
+		--os_version $(BOOT_OS_VER) --os_patch_level $(BOOT_PATCH) \
+		--out $(BOOT_OUT)
+	@echo "bootimg: $(BOOT_OUT) готов (header v$(BOOT_HEADER), LOAD_BASE=$(SM6375_LOAD_BASE))"
+
+disk:
+	@if [ ! -f "$(QEMU_DISK)" ]; then \
+		$(PYTHON) -c "import sys; open(sys.argv[1],'wb').truncate(int(sys.argv[2]))" \
+			$(QEMU_DISK) $$(( $(QEMU_DISK_SZ) )); \
+	fi
+
+clean-disk:
+	rm -f $(QEMU_DISK)
 
 clean:
 	cargo clean
 	rm -f $(BIN)
-
-# Позже: initramfs, run-gui, run-dtb, bootimg, bootimg-qemu, clean-disk, тестовый диск.
