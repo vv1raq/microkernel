@@ -121,6 +121,11 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     if !mm::selftest::run() {
         panic!("mm selftest failed");
     }
+    if drivers::qcom::iommu::selftest() {
+        kprintln!("iommu: LPAE walker selftest PASSED");
+    } else {
+        panic!("iommu LPAE selftest failed");
+    }
 
     if config::BOOT_SELFTEST_EXCEPTION {
         kprintln!("selftest: executing brk #0");

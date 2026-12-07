@@ -3,9 +3,17 @@ use crate::arch::aarch64::exceptions::TrapFrame;
 use crate::config;
 use crate::drivers::{gic, timer};
 use crate::sched;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 static HANDLERS: [AtomicUsize; config::IRQ_TABLE_SIZE] = [const { AtomicUsize::new(0) }; config::IRQ_TABLE_SIZE];
+static CURRENT_INTID: AtomicU32 = AtomicU32::new(0);
+
+/// INTID currently being dispatched. Handlers that share one entry point
+/// (for example the SMMU global/context fault lines) use this to find out
+/// which line fired.
+pub fn current() -> u32 {
+    CURRENT_INTID.load(Ordering::Relaxed)
+}
 
 /// Register an SPI/PPI handler. The handler runs with IRQs masked;
 /// it must not print (the console lock is not IRQ-safe).
@@ -22,6 +30,7 @@ pub extern "C" fn irq_dispatch(_frame: &mut TrapFrame) {
     if intid >= 1020 {
         return; // spurious
     }
+    CURRENT_INTID.store(intid, Ordering::Relaxed);
     if intid == timer::irq() {
         timer::rearm();
         gic::eoi(iar);

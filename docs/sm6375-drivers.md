@@ -16,7 +16,7 @@ were read and the resources were registered; a full stack is marked separately.
 | GPI DMA | `qcom/dma.rs` | probe |
 | PHY (UFS/USB/DSI) | `qcom/phy.rs` | probe + power_on/off |
 | NVMEM qfprom | `qcom/nvmem.rs` | probe + fuse read |
-| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: ID0-ID2 feature decode, probe/reset, SMR/S2CR, all context banks, stage-1 and stage-2 LPAE map/unmap (4K/2M/1G, block splitting), IOVA scan, TLB invalidate, global fault IRQ, display SID 0x820 and DSI command buffer mapping; secure context banks are TZ-owned |
+| SMMU/IOMMU | `qcom/iommu.rs` | SMMUv2 core: ID0-ID2 feature decode, multiple SMMU instances, SMR/S2CR, all context banks, 32..48-bit 3/4-level LPAE stage-1 and stage-2 (4K/2M/1G mappings, block/table splitting), IOVA scan, TLB maintenance (ASID/IOVA/VMID), ATS1PR address translation, per-context and global fault IRQs, power control, domain API, DSI command buffer mapping; secure context banks are programmed only from secure EL3 |
 | Remoteproc regions | `qcom/remoteproc.rs` | reserved-memory ADSP/CDSP/MPSS/WCN |
 | SPMI/PMIC | `qcom/spmi.rs` | arbiter + PMIC nodes |
 | GENI I2C/SPI | `qcom/geni_bus.rs` | probe |
@@ -57,13 +57,16 @@ were read and the resources were registered; a full stack is marked separately.
 3. **SPMI/RPMh transactions** — real regulators and PON.
 4. **MDSS clocks/regulators/SMMU + panel init** — display. Power/clock/
    GDSC/reset, panel AVDD, panel on/off-sequence parsing and a standalone
-   SMMUv2/qsmmu-v500 core (stage-1/2) with DSI command-buffer mapping are
-   implemented. Secure SMMU contexts require TZ/EL3 and are not programmed from
-   non-secure EL1. DSI host command transport, DSI PHY PLL/timing, SDE pipe and
-   backlight DCS remain.
+   SMMUv2/qsmmu-v500 core (stage-1/2, 32..48-bit, ATS, fault IRQs, multiple
+   instances) with DSI command-buffer mapping are implemented. Secure SMMU
+   contexts can only be programmed from secure EL3/TZ, not from non-secure
+   EL1. DSI host command transport, DSI PHY PLL/timing, SDE pipe and backlight
+   DCS remain.
 5. **DWC3 gadget/host + xHCI/UDC** — USB.
 6. **Remoteproc firmware loading + GLINK/SMD** — Wi-Fi, audio, modem.
-7. **SMMU mapping and interconnect** — DMA and performance.
+7. **Interconnect path votes** — DMA and performance; SMMU mapping, ATS and
+   fault handling themselves are implemented (the LPAE walker has a software
+   selftest that runs on QEMU).
 
 All blocks already find their FDT nodes and resources, so the next step is to
 hook transport code up to them without rewriting the discovery.
