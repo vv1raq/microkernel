@@ -47,6 +47,44 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 static DIAG_BASE: AtomicUsize = AtomicUsize::new(0);
 static DIAG_ON: AtomicBool = AtomicBool::new(false);
 
+fn fb_test_band(base: usize, stride: usize, x0: usize, y0: usize, color: u32) {
+    let put = |x: usize, y: usize| unsafe {
+        core::ptr::write_volatile((base + y * stride + x * 4) as *mut u32, color);
+    };
+    // Vertical then horizontal line, plus a filled square.
+    for y in 0..900 {
+        for x in 0..16 {
+            put(x0 + x, y0 + y);
+        }
+    }
+    for y in 0..16 {
+        for x in 0..900 {
+            put(x0 + x, y0 + y);
+        }
+    }
+    for y in 300..500 {
+        for x in 300..500 {
+            put(x0 + x, y0 + y);
+        }
+    }
+    let start = base + y0 * stride + x0 * 4;
+    crate::arch::aarch64::cache::clean_inval_dcache_range(start, start + 900 * stride);
+}
+
+/// Framebuffer stride calibration: red band uses 4320, green uses 4352.
+/// The straight one identifies the real stride.
+fn fb_test(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, config::FB_FALLBACK_SIZE) };
+    crate::arch::aarch64::cache::clean_inval_dcache_range(
+        base,
+        base + config::FB_FALLBACK_SIZE,
+    );
+    fb_test_band(base, 1080 * 4, 80, 100, 0x00ff_0000);
+    fb_test_band(base, 1088 * 4, 80, 1300, 0x0000_ff00);
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 /// Diagnostic marker written before the MMU/fbcon exist. It proves that the
 /// bootloader actually entered this image at the expected address.
 fn diag_fb_base(dtb: usize) -> usize {
@@ -154,6 +192,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
+            if config::BOOT_FB_TEST {
+                fb_test(dtb);
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
             if config::BOOT_FB_CONSOLE && console::fbcon::init(fdt.as_ref()) {
                 kprintln!("fbcon: screen output enabled");
             }

@@ -17,6 +17,8 @@ diag-marker = []
 safe-mode = []
 # Print each Qualcomm probe name before it runs.
 verbose-probes = []
+# Draw a framebuffer stride calibration pattern and halt.
+fb-test = []
 
 [dependencies]
 # No external crates.
