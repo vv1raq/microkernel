@@ -8,6 +8,7 @@
 //! Interrupts are not used: all events are polled from
 //! `SE_GENI_M_IRQ_STATUS`. Registers are described in `include/linux/soc/qcom/geni-se.h`.
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ---- GENI SE registers ----
 const GENI_FORCE_DEFAULT_REG: usize = 0x20;
@@ -74,6 +75,10 @@ const BITS_PER_BYTE: u32 = 8;
 
 /// Upper bound for polling a register (independent of the timer).
 const SPIN_LIMIT: u32 = 2_000_000;
+/// If the TX FIFO does not drain quickly, the UART is not wired/clocked:
+/// disable TX logging instead of blocking the boot.
+const TX_SPIN_LIMIT: u32 = 50_000;
+static TX_DEAD: AtomicBool = AtomicBool::new(false);
 
 pub struct Geni {
     base: usize,
@@ -168,9 +173,21 @@ impl Geni {
         self.w(SE_UART_TX_STOP_BIT_LEN, 0);
     }
 
+    /// Short TX-only poll. A live UART drains the FIFO in a few iterations;
+    /// a dead one must not stall the boot.
+    fn wait_set_tx(&self, off: usize, mask: u32) -> bool {
+        for _ in 0..TX_SPIN_LIMIT {
+            if self.r(off) & mask != 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     /// Send bytes with a single TX command (polled).
     pub fn write_bytes(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || TX_DEAD.load(Ordering::Relaxed) {
             return;
         }
         self.w(SE_GENI_TX_WATERMARK_REG, DEF_TX_WM);
@@ -180,7 +197,8 @@ impl Geni {
 
         let mut i = 0;
         while i < bytes.len() {
-            if !self.wait_set(SE_GENI_M_IRQ_STATUS, M_TX_FIFO_WATERMARK_EN) {
+            if !self.wait_set_tx(SE_GENI_M_IRQ_STATUS, M_TX_FIFO_WATERMARK_EN) {
+                TX_DEAD.store(true, Ordering::Relaxed);
                 break;
             }
             let n = core::cmp::min(bytes.len() - i, 8);
@@ -203,8 +221,15 @@ impl Geni {
             self.w(SE_GENI_M_IRQ_CLEAR, M_TX_FIFO_WATERMARK_EN);
             i += n;
         }
-        self.wait_set(SE_GENI_M_IRQ_STATUS, M_CMD_DONE_EN);
+        if !self.wait_set_tx(SE_GENI_M_IRQ_STATUS, M_CMD_DONE_EN) {
+            TX_DEAD.store(true, Ordering::Relaxed);
+        }
         self.w(SE_GENI_M_IRQ_CLEAR, M_CMD_DONE_EN);
+    }
+
+    /// False after TX was disabled because the FIFO never drained.
+    pub fn tx_alive() -> bool {
+        !TX_DEAD.load(Ordering::Relaxed)
     }
 
     /// Enable interrupt-driven reception. In FIFO mode the GENI UART receives
