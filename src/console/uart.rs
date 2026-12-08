@@ -42,7 +42,13 @@ fn install(k: Kind, base: usize, size: usize) {
     KIND.store(k as u8, Ordering::Release);
     match k {
         Kind::Pl011 => Pl011::new(base).init(0, 0),
-        Kind::Geni => Geni::new(base).init(),
+        Kind::Geni => {
+            let geni = Geni::new(base);
+            geni.init();
+            if !config::BOOT_GENI_TX {
+                Geni::disable_tx();
+            }
+        }
         Kind::None => {}
     }
 }

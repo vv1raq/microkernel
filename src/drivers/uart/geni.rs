@@ -232,6 +232,11 @@ impl Geni {
         !TX_DEAD.load(Ordering::Relaxed)
     }
 
+    /// Disable TX logging entirely (veux without a debug UART).
+    pub fn disable_tx() {
+        TX_DEAD.store(true, Ordering::Relaxed);
+    }
+
     /// Enable interrupt-driven reception. In FIFO mode the GENI UART receives
     /// continuously: it is enough to start a READ command and enable the watermark IRQ.
     pub fn enable_rx_irq(&self) {
