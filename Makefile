@@ -35,7 +35,7 @@ ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg verboseimg diagverboseimg
 
 build:
 	cargo build --release $(if $(FEATURES),--features $(FEATURES),)
@@ -82,6 +82,12 @@ safeimg:
 
 diagsafeimg:
 	$(MAKE) bootimg FEATURES=diag-marker,safe-mode BOOT_OUT=boot-diag-safe.img
+
+verboseimg:
+	$(MAKE) bootimg FEATURES=verbose-probes BOOT_OUT=boot-verbose.img
+
+diagverboseimg:
+	$(MAKE) bootimg FEATURES=diag-marker,verbose-probes BOOT_OUT=boot-diag-verbose.img
 
 # Build a GPT image with an EXT2 partition named rootfs.
 rootfs:

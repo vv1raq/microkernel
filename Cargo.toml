@@ -15,6 +15,8 @@ bench = false
 diag-marker = []
 # Skip Qualcomm/UFS/FS probes; keep MMU, fbcon, GIC, timer and the shell.
 safe-mode = []
+# Print each Qualcomm probe name before it runs.
+verbose-probes = []
 
 [dependencies]
 # No external crates.

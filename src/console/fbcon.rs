@@ -104,7 +104,11 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
 
     let mut simple: Option<(usize, usize, u32, u32, u32, u32)> = None; // base,size,w,h,stride,fmt
     let mut splash: Option<(usize, usize)> = None;
+    let mut has_mdss = false;
     fdt.walk(|n| {
+        if n.has_compatible("qcom,sde-kms") || n.has_compatible("qcom,mdss_mdp") {
+            has_mdss = true;
+        }
         if n.has_compatible("simple-framebuffer") {
             if let Some((base, size)) = n.reg(0) {
                 let w = n.prop_u32("width").unwrap_or(0);
@@ -170,6 +174,26 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         }
     }
 
+    if base == 0 && has_mdss {
+        // veux: the bootloader keeps continuous splash at 0x8520_0000 even
+        // when the boot DTB does not expose a `splash_region` node. The diag
+        // marker has proven that this buffer is on-screen.
+        base = config::FB_FALLBACK_BASE;
+        size = config::FB_FALLBACK_SIZE;
+        if w == 0 {
+            w = if pw != 0 { pw } else { config::FB_DEFAULT_WIDTH };
+        }
+        if h == 0 {
+            h = if ph != 0 { ph } else { config::FB_DEFAULT_HEIGHT };
+        }
+        bpp = config::FB_DEFAULT_BPP;
+        crate::kprintln!(
+            "fbcon: using veux splash fallback {:#x} ({}x{})",
+            base,
+            w,
+            h
+        );
+    }
     if base == 0 {
         return false;
     }

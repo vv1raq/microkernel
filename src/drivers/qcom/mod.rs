@@ -41,32 +41,41 @@ pub fn init(fdt: Option<&Fdt>) -> usize {
     let Some(fdt) = fdt else {
         return 0;
     };
+    macro_rules! probe {
+        ($name:expr, $call:expr) => {{
+            if crate::config::BOOT_VERBOSE_PROBES {
+                crate::kprintln!("qcom: {}", $name);
+            }
+            $call
+        }};
+    }
+
     let mut n = 0;
-    n += clock::probe(fdt);
-    n += reset::probe(fdt);
-    n += regulator::probe(fdt);
-    n += pinctrl::probe(fdt);
-    n += mailbox::probe(fdt);
-    n += dma::probe(fdt);
-    n += phy::probe(fdt);
-    n += nvmem::probe(fdt);
-    n += iommu::probe(fdt);
-    n += remoteproc::probe(fdt);
-    n += spmi::probe(fdt);
-    n += geni_bus::probe(fdt);
-    n += touch::probe(fdt);
-    n += display::probe(fdt);
-    n += usb::probe(fdt);
-    n += thermal::probe(fdt);
-    n += cpufreq::probe(fdt);
-    n += idle::probe(fdt);
-    n += wifi::probe(fdt);
-    n += audio::probe(fdt);
-    n += camera::probe(fdt);
-    n += gpu::probe(fdt);
-    n += modem::probe(fdt);
-    n += mmc::probe(fdt);
-    n += crypto::probe(fdt);
-    n += sensors::probe(fdt);
+    n += probe!("clock", clock::probe(fdt));
+    n += probe!("reset", reset::probe(fdt));
+    n += probe!("regulator", regulator::probe(fdt));
+    n += probe!("pinctrl", pinctrl::probe(fdt));
+    n += probe!("mailbox", mailbox::probe(fdt));
+    n += probe!("dma", dma::probe(fdt));
+    n += probe!("phy", phy::probe(fdt));
+    n += probe!("nvmem", nvmem::probe(fdt));
+    n += probe!("iommu", iommu::probe(fdt));
+    n += probe!("remoteproc", remoteproc::probe(fdt));
+    n += probe!("spmi", spmi::probe(fdt));
+    n += probe!("geni_bus", geni_bus::probe(fdt));
+    n += probe!("touch", touch::probe(fdt));
+    n += probe!("display", display::probe(fdt));
+    n += probe!("usb", usb::probe(fdt));
+    n += probe!("thermal", thermal::probe(fdt));
+    n += probe!("cpufreq", cpufreq::probe(fdt));
+    n += probe!("idle", idle::probe(fdt));
+    n += probe!("wifi", wifi::probe(fdt));
+    n += probe!("audio", audio::probe(fdt));
+    n += probe!("camera", camera::probe(fdt));
+    n += probe!("gpu", gpu::probe(fdt));
+    n += probe!("modem", modem::probe(fdt));
+    n += probe!("mmc", mmc::probe(fdt));
+    n += probe!("crypto", crypto::probe(fdt));
+    n += probe!("sensors", sensors::probe(fdt));
     n
 }

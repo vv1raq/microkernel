@@ -51,10 +51,14 @@ pub const BOOT_DSI_PANEL_SEQUENCE: bool = false;
 /// Diagnostic builds (see `make diagimg` / `make safeimg`).
 pub const BOOT_DIAG_MARKER: bool = cfg!(feature = "diag-marker");
 pub const BOOT_SAFE_MODE: bool = cfg!(feature = "safe-mode");
-/// veux continuous-splash fallback, used only by the diagnostic marker.
+pub const BOOT_VERBOSE_PROBES: bool = cfg!(feature = "verbose-probes");
+/// veux continuous-splash fallback, used by the diagnostic marker and by
+/// fbcon when the boot DTB does not describe `splash_region`.
 pub const DIAG_FB_BASE: usize = 0x8520_0000;
 pub const DIAG_FB_WIDTH: usize = 1080;
 pub const DIAG_FB_BPP: usize = 32;
+pub const FB_FALLBACK_BASE: usize = DIAG_FB_BASE;
+pub const FB_FALLBACK_SIZE: usize = 12 * 1024 * 1024;
 /// Enable PAN (Privileged Access Never) if the CPU supports it.
 /// The kernel accesses user memory via physical addresses, so
 /// PAN does not get in the way of copy_to/from_user, but it blocks stray access to EL0-VA.
