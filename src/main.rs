@@ -114,13 +114,6 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     console::uart::init_from_fdt(fdt.as_ref());
     diag_stage(dtb, 2, 0x0000_ffff); // UART initialized
 
-    kprintln!("{} (stage 7: EL0, IPC, capabilities)", config::KERNEL_NAME);
-    kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
-    match fdt.as_ref() {
-        Some(fdt) => report_fdt(fdt),
-        None => kprintln!("FDT: unavailable, using defaults"),
-    }
-
     diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
@@ -135,6 +128,17 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         }
         Err(e) => panic!("memory init failed: {}", e),
     }
+
+    // Logs are intentionally emitted after mm/fbcon: on veux without UART the
+    // screen is the only console, and printing earlier can stall on a dead
+    // GENI TX FIFO.
+    kprintln!("{} (stage 7: EL0, IPC, capabilities)", config::KERNEL_NAME);
+    kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
+    match fdt.as_ref() {
+        Some(fdt) => report_fdt(fdt),
+        None => kprintln!("FDT: unavailable, using defaults"),
+    }
+
     // Device registry: FDT nodes are matched against built-in drivers.
     // It also serves as the allow-list for device_create.
     let ndev = drivers::registry::discover(fdt.as_ref());
