@@ -92,11 +92,12 @@ fn diag_marker(dtb: usize) {
 
 /// One small square per completed early stage. If fbcon never appears, the
 /// rightmost square identifies the last stage that was reached.
-fn diag_stage(dtb: usize, stage: usize, color: u32) {
+pub(crate) fn diag_stage(dtb: usize, stage: usize, color: u32) {
     if !config::BOOT_DIAG_MARKER {
         return;
     }
-    diag_fill(dtb, color, 8 + stage * 36, 180, 32, 32);
+    let y = if stage >= 10 { 240 } else { 180 };
+    diag_fill(dtb, color, 8 + stage * 36, y, 32, 32);
 }
 
 #[no_mangle]

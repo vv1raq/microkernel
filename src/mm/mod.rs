@@ -66,6 +66,7 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
             push(&mut mem, &mut nm, Range::new(config::DEFAULT_RAM_BASE, config::DEFAULT_RAM_BASE + config::DEFAULT_RAM_SIZE));
         }
     }
+    crate::diag_stage(dtb, 10, 0x00ff_ff00); // FDT memory/reserved parsed
     if nm == 0 {
         return Err("no RAM described");
     }
@@ -74,11 +75,13 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     // the PMM/MMU, otherwise the error shows up as a panic on the page tables.
     validate_map(&mut mem[..nm], &rsv[..nr])?;
     nm = range::merge(&mut mem[..nm], nm);
+    crate::diag_stage(dtb, 11, 0x0000_ffff); // ranges validated
 
     push(&mut rsv, &mut nr, mmu::kernel_image());
     if !pmm::init(&mem[..nm], &rsv[..nr]) {
         return Err("PMM range table overflow (too many memory/reserved regions)");
     }
+    crate::diag_stage(dtb, 12, 0x00ff_00ff); // PMM ready
 
     // mappable RAM = RAM minus no-map
     let mut ram = mem;
@@ -97,7 +100,10 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     } else {
         0
     };
+    crate::diag_stage(dtb, 13, 0x00ff_8000); // before page tables
     mmu::init(&ram[..nram], &devs[..nd]).map_err(|_| "mmu::init failed")?;
+    crate::diag_stage(dtb, 14, 0x0080_00ff); // page tables built
     mmu::enable_on_this_cpu(true);
+    crate::diag_stage(dtb, 15, 0x0000_ff80); // MMU enabled
     Ok(())
 }
