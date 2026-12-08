@@ -207,14 +207,11 @@ fn clean_secondary_region(stack: usize, stack_top: usize) {
     crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
     // The stack was allocated and zeroed by the boot CPU: its lines must be flushed too.
     crate::arch::aarch64::cache::clean_inval_dcache_range(stack, stack_top);
-    // The whole kernel image (page tables and .data), so the secondary core
-    // sees a consistent state after enabling caches.
+    // The whole kernel image, then the page-table pages only. Cleaning the
+    // PMM bump span is unsafe: it can cross no-map/secure carveouts.
     let img = mmu::kernel_image();
     crate::arch::aarch64::cache::clean_inval_dcache_range(img.start, img.end);
-    let span = pmm::bump_span();
-    if span.end > span.start {
-        crate::arch::aarch64::cache::clean_inval_dcache_range(span.start, span.end);
-    }
+    mmu::clean_kernel_tables();
 }
 
 /// Bring up all secondary cores via PSCI CPU_ON. Returns the number started.

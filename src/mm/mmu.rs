@@ -202,6 +202,31 @@ pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {
     Some(e)
 }
 
+/// Clean the D-cache for every page-table page reachable from the kernel L0.
+/// Used before a secondary core enables the MMU/caches. Cleaning PMM ranges
+/// is not possible: they may contain no-map/secure carveouts, and a non-secure
+/// `dc civac` on those addresses can hang the bus.
+pub fn clean_kernel_tables() {
+    let l0 = kernel_l0();
+    if l0 != 0 {
+        clean_table_tree(l0, 0);
+    }
+}
+
+fn clean_table_tree(table: usize, level: usize) {
+    for i in 0..512 {
+        let e = rd(table as *const u64, i);
+        if e & 3 == PTE_TABLE {
+            let child = (e & ADDR_MASK) as usize;
+            if level < 2 {
+                clean_table_tree(child, level + 1);
+            }
+            cache::clean_inval_dcache_range(child, child + PAGE_SIZE);
+        }
+    }
+    cache::clean_inval_dcache_range(table, table + PAGE_SIZE);
+}
+
 /// Whether the kernel identity map already covers this physical address.
 /// The kernel maps all usable RAM as Normal WB during `mm::init`.
 pub fn is_kernel_mapped(va: usize) -> bool {
@@ -330,11 +355,13 @@ pub fn map_device(pa: usize, size: usize) -> Result<(), MapError> {
 pub fn enable_on_this_cpu(flush: bool) {
     let l0 = kernel_l0();
     if flush {
-        // Data may have been written with caches off: flush the image and table caches.
+        // The kernel image is safe to clean (we execute from it), but the PMM
+        // bump span can cross no-map/secure carveouts (veux hyp/xbl/cdsp).
+        // A non-secure `dc civac` on those addresses can hang the bus.
+        // Page tables were written with caches off, so they need no cleaning.
+        crate::diag_stage_abs(19, 0x00ff_0000); // before image cache clean
         let img = kernel_image();
         cache::clean_inval_dcache_range(img.start, img.end);
-        let span = pmm::bump_span();
-        cache::clean_inval_dcache_range(span.start, span.end);
     }
     crate::diag_stage_abs(16, 0x00ff_00ff); // cache clean done
 
