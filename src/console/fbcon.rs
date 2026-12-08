@@ -29,6 +29,10 @@ struct Fb {
     height: u32,
     stride: u32,
     bpp: u32,
+    /// Foreground and background pixel values (background is opaque black when
+    /// the SDE pipe blends the alpha channel).
+    fg: u32,
+    bg: u32,
     cols: u32,
     rows: u32,
     cx: u32,
@@ -43,6 +47,8 @@ const OFF: Fb = Fb {
     height: 0,
     stride: 0,
     bpp: 0,
+    fg: 0,
+    bg: 0,
     cols: 0,
     rows: 0,
     cx: 0,
@@ -132,7 +138,19 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
 
     let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) =
         (0u32, 0u32, 32u32, 0usize, 0usize, None);
-    if let Some((b, s)) = splash {
+    // Ground truth first: the SDE source pipe the bootloader left scanning
+    // gives the exact base address, stride, size and pixel format. Guessing
+    // any of them (or trusting `simple-framebuffer`) yields diagonal stripes.
+    let pipe = crate::drivers::qcom::display::detect_splash(fdt)
+        .filter(|p| (16..=32).contains(&p.bpp()));
+    if let Some(p) = pipe {
+        base = p.base;
+        w = p.src_w;
+        h = p.src_h;
+        bpp = p.bpp();
+        stride_override = Some(p.stride);
+        size = usize::MAX / 2;
+    } else if let Some((b, s)) = splash {
         // veux: the bootloader's `simple-framebuffer` (when present) can carry
         // a different stride than the buffer SDE actually scans. The splash
         // calibration proved 1080x2400x32 with a 4320-byte stride.
@@ -247,16 +265,47 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         height: h,
         stride,
         bpp,
+        fg: match bpp {
+            32 => 0xffff_ffff,
+            24 => 0x00ff_ffff,
+            _ => 0xffff,
+        },
+        bg: 0,
         cols: w / FONT_W as u32,
         rows: h / FONT_H as u32,
         cx: 0,
         cy: 0,
     };
+    // If the live pipe blends the alpha channel, plain 0 is fully transparent
+    // and the old splash content would show through. Use opaque black instead.
+    if let Some(p) = pipe {
+        if bpp == 32 && p.alpha_enabled() {
+            fb.bg = 0xffu32 << (p.alpha_byte() * 8);
+        }
+    }
     // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;
     fb.cx = 0;
     *FB.lock() = fb;
+    // Screen-visible proof of the detection result (row y=300):
+    // yellow = live SDE pipe decoded, red = not found/usable.
+    crate::diag_stage_abs(20, if pipe.is_some() { 0x00ff_ff00 } else { 0x00ff_0000 });
+    if let Some(p) = pipe {
+        crate::kprintln!(
+            "fbcon: sde pipe +{:#x} base {:#x} {}x{} stride {} bpp {} format {:#x} unpack {:#x} op {:#x} alpha {}",
+            p.offset,
+            p.base,
+            p.src_w,
+            p.src_h,
+            p.stride,
+            p.bpp(),
+            p.format,
+            p.unpack,
+            p.op_mode,
+            p.alpha_enabled()
+        );
+    }
     true
 }
 
@@ -268,7 +317,10 @@ fn draw_pixel(fb: &Fb, x: u32, y: u32, on: bool) {
     let addr = fb.base + off;
     unsafe {
         match fb.bpp {
-            32 => core::ptr::write_unaligned(addr as *mut u32, if on { 0xffff_ffff } else { 0 }),
+            32 => core::ptr::write_unaligned(
+                addr as *mut u32,
+                if on { fb.fg } else { fb.bg },
+            ),
             24 => {
                 let c = if on { 0xffu32 } else { 0 };
                 core::ptr::write_unaligned(addr as *mut u8, c as u8);
@@ -289,10 +341,20 @@ fn clean_rect(fb: &Fb, x0: u32, y0: u32, w: u32, h: u32) {
     cache::clean_inval_dcache_range(start, end);
 }
 
-fn clear_fb(fb: &Fb) {
-    unsafe {
-        core::ptr::write_bytes(fb.base as *mut u8, 0, fb.stride as usize * fb.height as usize);
+/// Fill `len` bytes at `addr` with the background colour.
+fn fill_bg(fb: &Fb, addr: usize, len: usize) {
+    if fb.bpp == 32 && fb.bg != 0 {
+        let p = addr as *mut u32;
+        for i in 0..len / 4 {
+            unsafe { core::ptr::write_volatile(p.add(i), fb.bg) };
+        }
+    } else {
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
+}
+
+fn clear_fb(fb: &Fb) {
+    fill_bg(fb, fb.base, fb.stride as usize * fb.height as usize);
     if fb.cached {
         cache::clean_inval_dcache_range(fb.base, fb.base + fb.stride as usize * fb.height as usize);
     }
@@ -303,8 +365,8 @@ fn scroll(g: &mut Fb) {
     let total = g.stride as usize * g.height as usize;
     unsafe {
         core::ptr::copy(fb_ptr(g.base + row), g.base as *mut u8, total - row);
-        core::ptr::write_bytes((g.base + total - row) as *mut u8, 0, row);
     }
+    fill_bg(g, g.base + total - row, row);
     if g.cached {
         cache::clean_inval_dcache_range(g.base, g.base + total);
     }

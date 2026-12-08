@@ -532,3 +532,161 @@ pub fn mdss_version() -> Option<u32> {
         .find(|b| b.kind == DisplayKind::Mdss)
         .map(|b| b.mmio.r32(0))
 }
+
+/// Live configuration of one SDE source pipe (SSPP).
+///
+/// The bootloader leaves continuous splash enabled, so MDSS keeps scanning a
+/// buffer. Its SSPP registers are the ground truth for the buffer the panel is
+/// actually showing: base address, stride, size and pixel format. fbcon uses
+/// them instead of guessing (a wrong stride turns text into diagonal stripes).
+#[derive(Clone, Copy, Default)]
+pub struct SplashPipe {
+    /// SSPP offset inside the MDSS window (from `qcom,sde-sspp-off`).
+    pub offset: usize,
+    /// `SSPP_SRC0_ADDR` — address of the scanned frame.
+    pub base: usize,
+    /// `SSPP_SRC_YSTRIDE0[15:0]` — line pitch in bytes.
+    pub stride: u32,
+    /// `SSPP_SRC_SIZE` — fetched width/height.
+    pub src_w: u32,
+    pub src_h: u32,
+    /// `SSPP_OUT_SIZE` — destination size on the mixer.
+    pub dst_w: u32,
+    pub dst_h: u32,
+    /// `SSPP_SRC_FORMAT`.
+    pub format: u32,
+    /// `SSPP_SRC_UNPACK_PATTERN`.
+    pub unpack: u32,
+    /// `SSPP_SRC_OP_MODE`.
+    pub op_mode: u32,
+}
+
+// SSPP register offsets (see the stock `sde_hw_sspp.c`).
+const SSPP_SRC_SIZE: usize = 0x00;
+const SSPP_OUT_SIZE: usize = 0x0c;
+const SSPP_SRC0_ADDR: usize = 0x14;
+const SSPP_SRC_YSTRIDE0: usize = 0x24;
+const SSPP_SRC_FORMAT: usize = 0x30;
+const SSPP_SRC_UNPACK_PATTERN: usize = 0x34;
+const SSPP_SRC_OP_MODE: usize = 0x38;
+
+impl SplashPipe {
+    /// Bits per pixel. `SSPP_SRC_FORMAT[10:9]` stores `bytes_per_pixel - 1`.
+    pub fn bpp(&self) -> u32 {
+        (((self.format >> 9) & 0x3) + 1) * 8
+    }
+
+    /// Frame format field: zero is linear; UBWC/other compression is not.
+    pub fn linear(&self) -> bool {
+        (self.format >> 30) & 0x3 == 0
+    }
+
+    /// `SRCC3_EN`: the third channel is blended as alpha instead of ignored.
+    pub fn alpha_enabled(&self) -> bool {
+        self.format & (1 << 8) != 0
+    }
+
+    /// Byte position of the alpha channel (`SSPP_SRC_UNPACK_PATTERN` maps each
+    /// source channel to one of the four bytes).
+    pub fn alpha_byte(&self) -> u32 {
+        for ch in 0..4 {
+            if (self.unpack >> (8 * ch)) & 0x3 == 3 {
+                return ch;
+            }
+        }
+        3
+    }
+
+    /// A pipe that is actually fetching a buffer.
+    pub fn active(&self) -> bool {
+        self.base != 0 && self.stride != 0 && self.src_w != 0 && self.src_h != 0
+    }
+}
+
+fn be_cells(data: &[u8], out: &mut [usize]) -> usize {
+    let mut n = 0usize;
+    while (n + 1) * 4 <= data.len() && n < out.len() {
+        let b = &data[n * 4..n * 4 + 4];
+        out[n] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        n += 1;
+    }
+    n
+}
+
+/// Decode the SDE source pipes the bootloader left running and return the one
+/// that scans the splash region. Requires only the FDT; it maps the MDSS
+/// window itself so it can be called from fbcon before the driver probe.
+pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
+    let mut mdss: Option<(usize, usize)> = None;
+    let mut offs = [0usize; 4];
+    let mut noffs = 0usize;
+    let mut splash: Option<(usize, usize)> = None;
+    fdt.walk(|n| {
+        if n.has_compatible("qcom,sde-kms") || n.has_compatible("qcom,mdss_mdp") {
+            if let Some((b, s)) = n.reg(0) {
+                if b != 0 && s != 0 {
+                    mdss = Some((b as usize, s as usize));
+                }
+            }
+            if let Some(p) = n.prop("qcom,sde-sspp-off") {
+                noffs = be_cells(p, &mut offs);
+            }
+        }
+        if n.parent == "reserved-memory" && n.name.contains("splash") {
+            if let Some((b, s)) = n.reg(0) {
+                splash = Some((b as usize, (b + s) as usize));
+            }
+        }
+        true
+    });
+    let (mmio_base, mmio_size) = mdss?;
+    if noffs == 0 {
+        return None;
+    }
+    let need = offs[..noffs]
+        .iter()
+        .map(|o| o + SSPP_SRC_OP_MODE + 4)
+        .max()?
+        .min(mmio_size);
+    let mmio = Mmio::map(mmio_base, need)?;
+
+    let mut best: Option<SplashPipe> = None;
+    for &off in &offs[..noffs] {
+        let size = mmio.r32(off + SSPP_SRC_SIZE);
+        let out = mmio.r32(off + SSPP_OUT_SIZE);
+        let p = SplashPipe {
+            offset: off,
+            base: mmio.r32(off + SSPP_SRC0_ADDR) as usize,
+            stride: mmio.r32(off + SSPP_SRC_YSTRIDE0) & 0xffff,
+            src_w: size & 0xffff,
+            src_h: size >> 16,
+            dst_w: out & 0xffff,
+            dst_h: out >> 16,
+            format: mmio.r32(off + SSPP_SRC_FORMAT),
+            unpack: mmio.r32(off + SSPP_SRC_UNPACK_PATTERN),
+            op_mode: mmio.r32(off + SSPP_SRC_OP_MODE),
+        };
+        if !p.active() || !p.linear() || !pmm::in_ram(p.base) {
+            continue;
+        }
+        // Prefer the pipe that reads the splash region, then the largest one.
+        let in_splash = |q: &SplashPipe| {
+            splash.map(|(s, e)| q.base >= s && q.base < e).unwrap_or(false)
+        };
+        let better = match best {
+            None => true,
+            Some(b) => {
+                let (bp, pp) = (in_splash(&b), in_splash(&p));
+                if bp != pp {
+                    pp
+                } else {
+                    p.src_w * p.src_h > b.src_w * b.src_h
+                }
+            }
+        };
+        if better {
+            best = Some(p);
+        }
+    }
+    best
+}

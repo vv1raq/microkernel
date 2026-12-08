@@ -9,11 +9,14 @@ pub struct Mmio {
 }
 
 impl Mmio {
-    /// Map the window as Device-nGnRnE.
+    /// Map the window as Device-nGnRnE. An existing device mapping is fine:
+    /// several drivers decode the same MDSS/GIC window.
     pub fn map(base: usize, size: usize) -> Option<Self> {
         let size = size.max(0x1000);
-        mmu::map_device(base, size).ok()?;
-        Some(Self { base, size })
+        match mmu::map_device(base, size) {
+            Ok(()) | Err(mmu::MapError::Exists) => Some(Self { base, size }),
+            Err(_) => None,
+        }
     }
 
     #[inline]

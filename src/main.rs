@@ -138,8 +138,11 @@ fn diag_fill_base(base: usize, color: u32, x0: usize, y0: usize, w: usize, h: us
             }
         }
     }
+    // Flush the whole rectangle, not just its first line: the marker is drawn
+    // before the MMU/fbcon exist and the display must see every row.
     let start = base + y0 * stride + x0 * 4;
-    crate::arch::aarch64::cache::clean_inval_dcache_range(start, start + w * 4);
+    let end = start + (h.saturating_sub(1)) * stride + w * 4;
+    crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
