@@ -336,6 +336,7 @@ pub fn enable_on_this_cpu(flush: bool) {
         let span = pmm::bump_span();
         cache::clean_inval_dcache_range(span.start, span.end);
     }
+    crate::diag_stage_abs(16, 0x00ff_00ff); // cache clean done
 
     let parange: u64;
     unsafe { asm!("mrs {}, id_aa64mmfr0_el1", out(reg) parange, options(nomem, nostack)) };
@@ -366,18 +367,25 @@ pub fn enable_on_this_cpu(flush: bool) {
             "ic iallu",
             "dsb nsh",
             "isb",
+            mair = in(reg) mair,
+            tcr = in(reg) tcr,
+            ttbr = in(reg) l0 as u64,
+            options(nostack),
+        );
+    }
+    crate::diag_stage_abs(17, 0x00ff_8000); // TCR/TTBR/TLB/I-cache configured
+    unsafe {
+        asm!(
             "mrs {t}, sctlr_el1",
             "orr {t}, {t}, {set}",
             "msr sctlr_el1, {t}",
             "isb",
-            mair = in(reg) mair,
-            tcr = in(reg) tcr,
-            ttbr = in(reg) l0 as u64,
             set = in(reg) sctlr_set,
             t = out(reg) _,
             options(nostack),
         );
     }
+    crate::diag_stage_abs(18, 0x0000_ff80); // MMU on
 }
 
 /// Make a physical page inaccessible in the kernel identity mapping —

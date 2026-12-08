@@ -42,6 +42,10 @@ use crate::arch::aarch64::cpu;
 use crate::drivers::{gic, timer};
 use crate::fdt::{Fdt, Region};
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static DIAG_BASE: AtomicUsize = AtomicUsize::new(0);
+static DIAG_ON: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostic marker written before the MMU/fbcon exist. It proves that the
 /// bootloader actually entered this image at the expected address.
@@ -67,8 +71,7 @@ fn diag_fb_base(dtb: usize) -> usize {
     config::DIAG_FB_BASE
 }
 
-fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
-    let base = diag_fb_base(dtb);
+fn diag_fill_base(base: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     let stride = config::DIAG_FB_WIDTH * config::DIAG_FB_BPP / 8;
     for y in y0..y0 + h {
         for x in x0..x0 + w {
@@ -82,12 +85,19 @@ fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
+fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
+    diag_fill_base(diag_fb_base(dtb), color, x0, y0, w, h);
+}
+
 fn diag_marker(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    DIAG_BASE.store(base, Ordering::Relaxed);
+    DIAG_ON.store(true, Ordering::Relaxed);
     // A white band plus R/G/B squares is easy to spot on any splash.
-    diag_fill(dtb, 0xffff_ffff, 0, 0, config::DIAG_FB_WIDTH, 64);
-    diag_fill(dtb, 0x00ff_0000, 0, 64, 96, 96);
-    diag_fill(dtb, 0x0000_ff00, 96, 64, 96, 96);
-    diag_fill(dtb, 0x0000_00ff, 192, 64, 96, 96);
+    diag_fill_base(base, 0xffff_ffff, 0, 0, config::DIAG_FB_WIDTH, 64);
+    diag_fill_base(base, 0x00ff_0000, 0, 64, 96, 96);
+    diag_fill_base(base, 0x0000_ff00, 96, 64, 96, 96);
+    diag_fill_base(base, 0x0000_00ff, 192, 64, 96, 96);
 }
 
 /// One small square per completed early stage. If fbcon never appears, the
@@ -96,8 +106,34 @@ pub(crate) fn diag_stage(dtb: usize, stage: usize, color: u32) {
     if !config::BOOT_DIAG_MARKER {
         return;
     }
-    let y = if stage >= 10 { 240 } else { 180 };
+    let y = if stage >= 16 {
+        300
+    } else if stage >= 10 {
+        240
+    } else {
+        180
+    };
     diag_fill(dtb, color, 8 + stage * 36, y, 32, 32);
+}
+
+/// Stage marker using the base recorded by `diag_marker` (usable from mm/MMU
+/// code that does not have the DTB pointer).
+pub(crate) fn diag_stage_abs(stage: usize, color: u32) {
+    if !config::BOOT_DIAG_MARKER || !DIAG_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = DIAG_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let y = if stage >= 16 {
+        300
+    } else if stage >= 10 {
+        240
+    } else {
+        180
+    };
+    diag_fill_base(base, color, 8 + stage * 36, y, 32, 32);
 }
 
 #[no_mangle]
