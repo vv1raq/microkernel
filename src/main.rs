@@ -67,24 +67,36 @@ fn diag_fb_base(dtb: usize) -> usize {
     config::DIAG_FB_BASE
 }
 
-fn diag_marker(dtb: usize) {
+fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     let base = diag_fb_base(dtb);
     let stride = config::DIAG_FB_WIDTH * config::DIAG_FB_BPP / 8;
-    let fill = |color: u32, x0: usize, y0: usize, w: usize, h: usize| {
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                unsafe {
-                    core::ptr::write_volatile((base + y * stride + x * 4) as *mut u32, color);
-                }
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            unsafe {
+                core::ptr::write_volatile((base + y * stride + x * 4) as *mut u32, color);
             }
         }
-    };
-    // A white band plus R/G/B squares is easy to spot on any splash.
-    fill(0xffff_ffff, 0, 0, config::DIAG_FB_WIDTH, 64);
-    fill(0x00ff_0000, 0, 64, 96, 96);
-    fill(0x0000_ff00, 96, 64, 96, 96);
-    fill(0x0000_00ff, 192, 64, 96, 96);
+    }
+    let start = base + y0 * stride + x0 * 4;
+    crate::arch::aarch64::cache::clean_inval_dcache_range(start, start + w * 4);
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+fn diag_marker(dtb: usize) {
+    // A white band plus R/G/B squares is easy to spot on any splash.
+    diag_fill(dtb, 0xffff_ffff, 0, 0, config::DIAG_FB_WIDTH, 64);
+    diag_fill(dtb, 0x00ff_0000, 0, 64, 96, 96);
+    diag_fill(dtb, 0x0000_ff00, 96, 64, 96, 96);
+    diag_fill(dtb, 0x0000_00ff, 192, 64, 96, 96);
+}
+
+/// One small square per completed early stage. If fbcon never appears, the
+/// rightmost square identifies the last stage that was reached.
+fn diag_stage(dtb: usize, stage: usize, color: u32) {
+    if !config::BOOT_DIAG_MARKER {
+        return;
+    }
+    diag_fill(dtb, color, 8 + stage * 36, 180, 32, 32);
 }
 
 #[no_mangle]
@@ -98,7 +110,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         Ok(fdt) => Some(fdt),
         Err(_) => None,
     };
+    diag_stage(dtb, 1, 0x00ff_ff00); // DTB parsed
     console::uart::init_from_fdt(fdt.as_ref());
+    diag_stage(dtb, 2, 0x0000_ffff); // UART initialized
 
     kprintln!("{} (stage 7: EL0, IPC, capabilities)", config::KERNEL_NAME);
     kprintln!("CPU {} at EL{}, DTB at {:#x}", cpu::cpu_id(), cpu::current_el(), dtb);
@@ -107,10 +121,14 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         None => kprintln!("FDT: unavailable, using defaults"),
     }
 
+    diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
             if config::BOOT_FB_CONSOLE && console::fbcon::init(fdt.as_ref()) {
                 kprintln!("fbcon: screen output enabled");
+            }
+            if !console::fbcon::enabled() {
+                diag_stage(dtb, 4, 0x00ff_00ff); // mm done, fbcon unavailable
             }
             let (total, free) = mm::pmm::stats();
             kprintln!("MMU enabled, PMM: {} / {} pages free", free, total);
@@ -122,6 +140,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let ndev = drivers::registry::discover(fdt.as_ref());
     let (ndrv, _) = drivers::registry::counts();
     kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
+    if !console::fbcon::enabled() {
+        diag_stage(dtb, 5, 0x00ff_8000); // platform init starting
+    }
     if config::BOOT_SAFE_MODE {
         kprintln!("safe mode: Qualcomm/UFS/FS probes skipped");
     } else {
@@ -183,6 +204,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         }
         fs::init();
         fs::selftest();
+    }
+    if !console::fbcon::enabled() {
+        diag_stage(dtb, 6, 0x0080_00ff); // platform/FS init finished
     }
 
     if mm::mmu::pan_enabled() {
