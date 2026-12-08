@@ -130,9 +130,19 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         true
     });
 
-    let (pw, ph) = panel_dims(fdt);
-    let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) = (0u32, 0u32, 32u32, 0usize, 0usize, None);
-    if let Some((b, s, sw, sh, ss, _fmt)) = simple {
+    let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) =
+        (0u32, 0u32, 32u32, 0usize, 0usize, None);
+    if let Some((b, s)) = splash {
+        // veux: the bootloader's `simple-framebuffer` (when present) can carry
+        // a different stride than the buffer SDE actually scans. The splash
+        // calibration proved 1080x2400x32 with a 4320-byte stride.
+        base = b;
+        size = s;
+        w = config::FB_DEFAULT_WIDTH;
+        h = config::FB_DEFAULT_HEIGHT;
+        bpp = config::FB_DEFAULT_BPP;
+        stride_override = Some(w * bpp / 8);
+    } else if let Some((b, s, sw, sh, ss, _fmt)) = simple {
         base = b;
         size = s;
         w = sw;
@@ -145,12 +155,6 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
             config::FB_DEFAULT_BPP
         };
         stride_override = if ss != 0 { Some(ss) } else { None };
-    } else if let Some((b, s)) = splash {
-        base = b;
-        size = s;
-        w = pw;
-        h = ph;
-        bpp = config::FB_DEFAULT_BPP;
     } else if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
         w = uw;
         h = uh;
@@ -180,13 +184,10 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         // marker has proven that this buffer is on-screen.
         base = config::FB_FALLBACK_BASE;
         size = config::FB_FALLBACK_SIZE;
-        if w == 0 {
-            w = if pw != 0 { pw } else { config::FB_DEFAULT_WIDTH };
-        }
-        if h == 0 {
-            h = if ph != 0 { ph } else { config::FB_DEFAULT_HEIGHT };
-        }
+        w = config::FB_DEFAULT_WIDTH;
+        h = config::FB_DEFAULT_HEIGHT;
         bpp = config::FB_DEFAULT_BPP;
+        stride_override = Some(w * bpp / 8);
         crate::kprintln!(
             "fbcon: using veux splash fallback {:#x} ({}x{})",
             base,
