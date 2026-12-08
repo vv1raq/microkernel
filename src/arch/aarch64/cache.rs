@@ -9,7 +9,10 @@ fn dline() -> usize {
 }
 
 pub fn clean_inval_dcache_range(start: usize, end: usize) {
-    let l = dline();
+    // Conservative step: `dc civac` operates on the containing cache line, so
+    // a 4-byte stride covers every possible line size. This avoids stale
+    // framebuffer lines on SoCs where CTR_EL0.DminLine looks wrong.
+    let l = 4usize;
     let mut a = start & !(l - 1);
     while a < end {
         unsafe { asm!("dc civac, {}", in(reg) a, options(nostack)) };
