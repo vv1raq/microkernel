@@ -35,7 +35,7 @@ ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg verboseimg diagverboseimg fbtestimg fbfillimg
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg verboseimg diagverboseimg fbtestimg fbfillimg fbprobeimg
 
 build:
 	cargo build --release $(if $(FEATURES),--features $(FEATURES),)
@@ -94,6 +94,10 @@ fbtestimg:
 
 fbfillimg:
 	$(MAKE) bootimg FEATURES=fb-fill BOOT_OUT=boot-fbfill.img
+
+# Print the live SDE SSPP registers (base/stride/format) on screen and halt.
+fbprobeimg:
+	$(MAKE) bootimg FEATURES=fb-probe BOOT_OUT=boot-fbprobe.img
 
 # Build a GPT image with an EXT2 partition named rootfs.
 rootfs:

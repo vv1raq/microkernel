@@ -130,7 +130,20 @@ fn diag_fb_base(dtb: usize) -> usize {
 }
 
 fn diag_fill_base(base: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
-    let stride = config::DIAG_FB_WIDTH * config::DIAG_FB_BPP / 8;
+    fill_at(
+        base,
+        config::DIAG_FB_WIDTH * config::DIAG_FB_BPP / 8,
+        color,
+        x0,
+        y0,
+        w,
+        h,
+    );
+}
+
+/// Fill a rectangle at an explicit base/stride and flush the whole rectangle.
+/// Used by the display probe, which must use the real hardware stride.
+fn fill_at(base: usize, stride: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     for y in y0..y0 + h {
         for x in x0..x0 + w {
             unsafe {
@@ -138,11 +151,168 @@ fn diag_fill_base(base: usize, color: u32, x0: usize, y0: usize, w: usize, h: us
             }
         }
     }
-    // Flush the whole rectangle, not just its first line: the marker is drawn
-    // before the MMU/fbcon exist and the display must see every row.
     let start = base + y0 * stride + x0 * 4;
     let end = start + (h.saturating_sub(1)) * stride + w * 4;
     crate::arch::aarch64::cache::clean_inval_dcache_range(start, end);
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_hex(buf: &mut [u8], pos: &mut usize, v: usize, digits: usize) {
+    for i in (0..digits).rev() {
+        buf[*pos] = HEX[(v >> (i * 4)) & 0xf];
+        *pos += 1;
+    }
+}
+
+fn push_str(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    buf[*pos..*pos + s.len()].copy_from_slice(s);
+    *pos += s.len();
+}
+
+/// Draw one scaled 8x16 text line at base/stride.
+fn fb_text_at(
+    base: usize,
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    scale: usize,
+    color: u32,
+    text: &[u8],
+) {
+    let mut pen = x0;
+    for &ch in text {
+        let idx = if (32..127).contains(&ch) {
+            (ch - 32) as usize
+        } else {
+            (b'?' - 32) as usize
+        };
+        let glyph = &crate::console::font8x16::FONT[idx];
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..8 {
+                if bits & (1 << col) != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let x = pen + col * scale + dx;
+                            let y = y0 + row * scale + dy;
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    (base + y * stride + x * 4) as *mut u32,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pen += 8 * scale;
+    }
+}
+
+/// One `KEY VALUE` line in hexadecimal.
+fn kv_line(base: usize, stride: usize, y: usize, color: u32, key: &[u8], v: usize, digits: usize) {
+    let mut buf = [0u8; 48];
+    let mut n = 0;
+    push_str(&mut buf, &mut n, key);
+    push_hex(&mut buf, &mut n, v, digits);
+    fb_text_at(base, stride, 8, y, 2, color, &buf[..n]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_line2(
+    base: usize,
+    stride: usize,
+    y: usize,
+    color: u32,
+    key: &[u8],
+    a: usize,
+    ad: usize,
+    b: usize,
+    bd: usize,
+) {
+    let mut buf = [0u8; 64];
+    let mut n = 0;
+    push_str(&mut buf, &mut n, key);
+    push_hex(&mut buf, &mut n, a, ad);
+    push_str(&mut buf, &mut n, b" ");
+    push_hex(&mut buf, &mut n, b, bd);
+    fb_text_at(base, stride, 8, y, 2, color, &buf[..n]);
+}
+
+/// Dump the live SDE pipe registers as text at one base/stride.
+fn probe_dump(
+    base: usize,
+    stride: usize,
+    y0: usize,
+    color: u32,
+    pipe: Option<crate::drivers::qcom::display::SplashPipe>,
+    tag: &[u8],
+) {
+    let mut y = y0;
+    fb_text_at(base, stride, 8, y, 2, color, tag);
+    y += 40;
+    kv_line(base, stride, y, color, b"PIPE ", pipe.is_some() as usize, 1);
+    y += 40;
+    if let Some(p) = pipe {
+        kv_line(base, stride, y, color, b"OFF ", p.offset, 5);
+        y += 40;
+        kv_line(base, stride, y, color, b"BASE ", p.base, 8);
+        y += 40;
+        kv_line2(base, stride, y, color, b"SIZ ", p.src_w as usize, 4, p.src_h as usize, 4);
+        y += 40;
+        kv_line(base, stride, y, color, b"STRD ", p.stride as usize, 4);
+        y += 40;
+        kv_line(base, stride, y, color, b"BPP ", p.bpp() as usize, 2);
+        y += 40;
+        kv_line(base, stride, y, color, b"FMT ", p.format as usize, 8);
+        y += 40;
+        kv_line(base, stride, y, color, b"UNP ", p.unpack as usize, 8);
+        y += 40;
+        kv_line(base, stride, y, color, b"ALPHA ", p.alpha_enabled() as usize, 1);
+        y += 40;
+        kv_line2(base, stride, y, color, b"SXY ", p.src_x as usize, 4, p.src_y as usize, 4);
+        y += 40;
+        kv_line2(base, stride, y, color, b"DXY ", p.dst_x as usize, 4, p.dst_y as usize, 4);
+        y += 40;
+        kv_line2(base, stride, y, color, b"DSZ ", p.dst_w as usize, 4, p.dst_h as usize, 4);
+    } else {
+        kv_line(base, stride, y, color, b"BASE ", config::DIAG_FB_BASE, 8);
+        y += 40;
+        kv_line(base, stride, y, color, b"STRD ", config::DIAG_FB_WIDTH * 4, 4);
+    }
+}
+
+/// Display probe: print the live SDE SSPP parameters with the font at the buffer
+/// we already know MDSS scans (0x8520_0000, stride 4320 -> the early stage
+/// markers are visible there), then repeat the dump on the *detected* buffer.
+/// The image is left on screen, so a single photo reveals the real registers
+/// even if fbcon output is otherwise unreadable.
+fn fb_probe(fdt: Option<&Fdt>) {
+    let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
+    let fbase = config::DIAG_FB_BASE;
+    let fstride = config::DIAG_FB_WIDTH * 4;
+
+    // Black background for the report on the proven buffer.
+    fill_at(fbase, fstride, 0, 0, 0, config::DIAG_FB_WIDTH, 620);
+    // Horizontal colour bars at the bottom: if these are straight and touch the
+    // panel edges, the proven base/stride is exactly what SDE scans.
+    fill_at(fbase, fstride, 0xffff_ffff, 0, 2180, config::DIAG_FB_WIDTH, 50);
+    fill_at(fbase, fstride, 0x00ff_0000, 0, 2230, config::DIAG_FB_WIDTH, 50);
+    fill_at(fbase, fstride, 0x0000_ff00, 0, 2280, config::DIAG_FB_WIDTH, 50);
+    fill_at(fbase, fstride, 0x0000_00ff, 0, 2330, config::DIAG_FB_WIDTH, 50);
+    probe_dump(fbase, fstride, 8, 0xffff_ffff, pipe, b"PROVEN BASE 85200000 STRIDE 4320");
+
+    // Second copy on the detected buffer, in red, so we can tell whether the
+    // detected base is what the panel shows.
+    if let Some(p) = pipe {
+        let sane = p.base >= 0x8000_0000 && p.base < 0xa000_0000 && p.stride >= 1024;
+        if sane && (p.base != fbase || p.stride as usize != fstride) {
+            fill_at(p.base, p.stride as usize, 0, 0, 700, config::DIAG_FB_WIDTH, 620);
+            probe_dump(p.base, p.stride as usize, 708, 0x00ff_4040, pipe, b"DETECTED BUFFER");
+        }
+    }
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
@@ -215,6 +385,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
+            if config::BOOT_FB_PROBE {
+                fb_probe(fdt.as_ref());
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
             if config::BOOT_FB_TEST {
                 fb_test(dtb);
                 drivers::watchdog::qcom::init(fdt.as_ref());

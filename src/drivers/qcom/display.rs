@@ -550,9 +550,15 @@ pub struct SplashPipe {
     /// `SSPP_SRC_SIZE` — fetched width/height.
     pub src_w: u32,
     pub src_h: u32,
+    /// `SSPP_SRC_XY` — top-left of the fetched rectangle (in source pixels).
+    pub src_x: u32,
+    pub src_y: u32,
     /// `SSPP_OUT_SIZE` — destination size on the mixer.
     pub dst_w: u32,
     pub dst_h: u32,
+    /// `SSPP_OUT_XY` — top-left of the destination rectangle (panel pixels).
+    pub dst_x: u32,
+    pub dst_y: u32,
     /// `SSPP_SRC_FORMAT`.
     pub format: u32,
     /// `SSPP_SRC_UNPACK_PATTERN`.
@@ -563,7 +569,9 @@ pub struct SplashPipe {
 
 // SSPP register offsets (see the stock `sde_hw_sspp.c`).
 const SSPP_SRC_SIZE: usize = 0x00;
+const SSPP_SRC_XY: usize = 0x08;
 const SSPP_OUT_SIZE: usize = 0x0c;
+const SSPP_OUT_XY: usize = 0x10;
 const SSPP_SRC0_ADDR: usize = 0x14;
 const SSPP_SRC_YSTRIDE0: usize = 0x24;
 const SSPP_SRC_FORMAT: usize = 0x30;
@@ -653,15 +661,21 @@ pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
     let mut best: Option<SplashPipe> = None;
     for &off in &offs[..noffs] {
         let size = mmio.r32(off + SSPP_SRC_SIZE);
+        let xyc = mmio.r32(off + SSPP_SRC_XY);
         let out = mmio.r32(off + SSPP_OUT_SIZE);
+        let outxy = mmio.r32(off + SSPP_OUT_XY);
         let p = SplashPipe {
             offset: off,
             base: mmio.r32(off + SSPP_SRC0_ADDR) as usize,
             stride: mmio.r32(off + SSPP_SRC_YSTRIDE0) & 0xffff,
             src_w: size & 0xffff,
             src_h: size >> 16,
+            src_x: xyc & 0xffff,
+            src_y: xyc >> 16,
             dst_w: out & 0xffff,
             dst_h: out >> 16,
+            dst_x: outxy & 0xffff,
+            dst_y: outxy >> 16,
             format: mmio.r32(off + SSPP_SRC_FORMAT),
             unpack: mmio.r32(off + SSPP_SRC_UNPACK_PATTERN),
             op_mode: mmio.r32(off + SSPP_SRC_OP_MODE),

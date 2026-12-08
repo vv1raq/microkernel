@@ -21,6 +21,8 @@ verbose-probes = []
 fb-test = []
 # Fill the whole framebuffer with white and halt.
 fb-fill = []
+# Print live SDE SSPP registers on screen (readable fallback buffer) and halt.
+fb-probe = []
 
 [dependencies]
 # No external crates.
