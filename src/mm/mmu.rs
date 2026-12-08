@@ -202,6 +202,14 @@ pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {
     Some(e)
 }
 
+/// Whether the kernel identity map already covers this physical address.
+/// The kernel maps all usable RAM as Normal WB during `mm::init`.
+pub fn is_kernel_mapped(va: usize) -> bool {
+    let l0 = kernel_l0();
+    let _g = PT_LOCK.lock();
+    translate(l0, va).is_some()
+}
+
 /// VA -> (PA, descriptor); handles L1/L2 blocks and L3 pages.
 pub fn translate(l0: usize, va: usize) -> Option<(usize, u64)> {
     let mut t = l0 as *const u64;

@@ -225,14 +225,18 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     }
 
     // splash lives in RAM and is already identity-mapped (Normal WB); simplefb
-    // may be in no-map, in which case we map it as Device.
-    let cached = match mmu::map_device(base, need.max(0x1000)) {
-        Ok(()) => false, // just mapped as Device
-        // RAM is already mapped by a 2 MiB block: map_page returns Conflict, but
-        // this is Normal memory and must be cleaned from the D-cache.
-        Err(mmu::MapError::Exists) | Err(mmu::MapError::Conflict) => true,
-        Err(_) => return false,
-    };
+    // may be in no-map, in which case we map it as Device. `map_device` treats
+    // an existing mapping as success, so query the kernel map explicitly:
+    // otherwise fbcon would skip D-cache cleaning and MDSS would keep reading
+    // the stale splash image.
+    let mapped_ram = crate::mm::pmm::in_ram(base) && mmu::is_kernel_mapped(base);
+    let cached = mapped_ram;
+    if !mapped_ram {
+        match mmu::map_device(base, need.max(0x1000)) {
+            Ok(()) | Err(mmu::MapError::Exists) | Err(mmu::MapError::Conflict) => {}
+            Err(_) => return false,
+        }
+    }
 
     let mut fb = Fb {
         enabled: true,
