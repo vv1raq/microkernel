@@ -43,8 +43,55 @@ use crate::drivers::{gic, timer};
 use crate::fdt::{Fdt, Region};
 use core::arch::asm;
 
+/// Diagnostic marker written before the MMU/fbcon exist. It proves that the
+/// bootloader actually entered this image at the expected address.
+fn diag_fb_base(dtb: usize) -> usize {
+    if dtb != 0 {
+        if let Ok(fdt) = unsafe { Fdt::from_ptr(dtb) } {
+            let mut base = 0usize;
+            fdt.walk(|n| {
+                if n.parent == "reserved-memory" && n.name.contains("splash") {
+                    if let Some((b, _)) = n.reg(0) {
+                        if b != 0 {
+                            base = b as usize;
+                        }
+                    }
+                }
+                true
+            });
+            if base != 0 {
+                return base;
+            }
+        }
+    }
+    config::DIAG_FB_BASE
+}
+
+fn diag_marker(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    let stride = config::DIAG_FB_WIDTH * config::DIAG_FB_BPP / 8;
+    let fill = |color: u32, x0: usize, y0: usize, w: usize, h: usize| {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                unsafe {
+                    core::ptr::write_volatile((base + y * stride + x * 4) as *mut u32, color);
+                }
+            }
+        }
+    };
+    // A white band plus R/G/B squares is easy to spot on any splash.
+    fill(0xffff_ffff, 0, 0, config::DIAG_FB_WIDTH, 64);
+    fill(0x00ff_0000, 0, 64, 96, 96);
+    fill(0x0000_ff00, 96, 64, 96, 96);
+    fill(0x0000_00ff, 192, 64, 96, 96);
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
+    if config::BOOT_DIAG_MARKER {
+        diag_marker(dtb);
+    }
     // The DTB is parsed before the console: on real hardware the UART address
     // is known only from it, and writing to the QEMU PL011 address is not allowed.
     let fdt = match unsafe { Fdt::from_ptr(dtb) } {
@@ -75,64 +122,68 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let ndev = drivers::registry::discover(fdt.as_ref());
     let (ndrv, _) = drivers::registry::counts();
     kprintln!("drivers: {} devices, {} drivers registered", ndev, ndrv);
-    let nplat = drivers::qcom::init(fdt.as_ref());
-    if nplat != 0 {
-        kprintln!("platform: {} Qualcomm blocks initialized", nplat);
-    }
-    input::touch::init(fdt.as_ref());
-    if drivers::qcom::display::dispcc_present() {
-        let ok = drivers::qcom::display::power_on();
-        if let Some(p) = drivers::qcom::display::panel_info() {
-            kprintln!(
-                "display: {} {}x{} max-br {} power {}",
-                p.name,
-                p.width,
-                p.height,
-                p.max_brightness,
-                ok
-            );
+    if config::BOOT_SAFE_MODE {
+        kprintln!("safe mode: Qualcomm/UFS/FS probes skipped");
+    } else {
+        let nplat = drivers::qcom::init(fdt.as_ref());
+        if nplat != 0 {
+            kprintln!("platform: {} Qualcomm blocks initialized", nplat);
         }
-        if let Some((pa, iova)) = drivers::qcom::display::alloc_cmd_buffer() {
-            kprintln!("display: DSI cmd buffer pa {:#x} iova {:#x}", pa, iova);
-        }
-        if let Some(rev) = drivers::qcom::display::dsi_phy_revision() {
-            kprintln!("display: DSI PHY revision {:#x}", rev);
-        }
-        drivers::qcom::dsi::log_status();
-        if config::BOOT_DSI_READ_POWER {
-            match drivers::qcom::dsi::panel_power_mode() {
-                Some(v) => kprintln!("dsi: panel power mode {:#x}", v),
-                None => kprintln!("dsi: panel did not answer DCS read"),
+        input::touch::init(fdt.as_ref());
+        if drivers::qcom::display::dispcc_present() {
+            let ok = drivers::qcom::display::power_on();
+            if let Some(p) = drivers::qcom::display::panel_info() {
+                kprintln!(
+                    "display: {} {}x{} max-br {} power {}",
+                    p.name,
+                    p.width,
+                    p.height,
+                    p.max_brightness,
+                    ok
+                );
+            }
+            if let Some((pa, iova)) = drivers::qcom::display::alloc_cmd_buffer() {
+                kprintln!("display: DSI cmd buffer pa {:#x} iova {:#x}", pa, iova);
+            }
+            if let Some(rev) = drivers::qcom::display::dsi_phy_revision() {
+                kprintln!("display: DSI PHY revision {:#x}", rev);
+            }
+            drivers::qcom::dsi::log_status();
+            if config::BOOT_DSI_READ_POWER {
+                match drivers::qcom::dsi::panel_power_mode() {
+                    Some(v) => kprintln!("dsi: panel power mode {:#x}", v),
+                    None => kprintln!("dsi: panel did not answer DCS read"),
+                }
+            }
+            if config::BOOT_DSI_PANEL_SEQUENCE {
+                let total = drivers::qcom::display::panel_on_commands();
+                let sent = drivers::qcom::dsi::send_panel_on();
+                kprintln!("dsi: panel on-sequence {}/{} commands sent", sent, total);
+                if sent != 0 {
+                    let level = drivers::qcom::display::panel_info()
+                        .map(|p| p.max_brightness / 2)
+                        .unwrap_or(1023)
+                        .max(1);
+                    let bl = drivers::qcom::dsi::set_brightness(level);
+                    kprintln!("dsi: backlight {} set {}", level, bl);
+                }
             }
         }
-        if config::BOOT_DSI_PANEL_SEQUENCE {
-            let total = drivers::qcom::display::panel_on_commands();
-            let sent = drivers::qcom::dsi::send_panel_on();
-            kprintln!("dsi: panel on-sequence {}/{} commands sent", sent, total);
-            if sent != 0 {
-                let level = drivers::qcom::display::panel_info()
-                    .map(|p| p.max_brightness / 2)
-                    .unwrap_or(1023)
-                    .max(1);
-                let bl = drivers::qcom::dsi::set_brightness(level);
-                kprintln!("dsi: backlight {} set {}", level, bl);
-            }
+        // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
+        if let Some(f) = fdt.as_ref() {
+            drivers::phy::qcom_ufs::probe(f);
         }
+        let _ = drivers::block::init(fdt.as_ref());
+        if drivers::ufs::init() {
+            drivers::block::use_ufs();
+        }
+        if drivers::block::present() {
+            drivers::block::select_rootfs(fdt.as_ref().and_then(|f| f.bootargs()));
+            drivers::block::selftest();
+        }
+        fs::init();
+        fs::selftest();
     }
-    // virtio-blk is needed before FS/init: without -drive QEMU simply won't find a block device.
-    if let Some(f) = fdt.as_ref() {
-        drivers::phy::qcom_ufs::probe(f);
-    }
-    let _ = drivers::block::init(fdt.as_ref());
-    if drivers::ufs::init() {
-        drivers::block::use_ufs();
-    }
-    if drivers::block::present() {
-        drivers::block::select_rootfs(fdt.as_ref().and_then(|f| f.bootargs()));
-        drivers::block::selftest();
-    }
-    fs::init();
-    fs::selftest();
 
     if mm::mmu::pan_enabled() {
         kprintln!("hardening: PAN enabled");

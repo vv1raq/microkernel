@@ -48,6 +48,13 @@ pub const BOOT_FB_CONSOLE: bool = true;
 /// live bootloader splash, so both default to off).
 pub const BOOT_DSI_READ_POWER: bool = false;
 pub const BOOT_DSI_PANEL_SEQUENCE: bool = false;
+/// Diagnostic builds (see `make diagimg` / `make safeimg`).
+pub const BOOT_DIAG_MARKER: bool = cfg!(feature = "diag-marker");
+pub const BOOT_SAFE_MODE: bool = cfg!(feature = "safe-mode");
+/// veux continuous-splash fallback, used only by the diagnostic marker.
+pub const DIAG_FB_BASE: usize = 0x8520_0000;
+pub const DIAG_FB_WIDTH: usize = 1080;
+pub const DIAG_FB_BPP: usize = 32;
 /// Enable PAN (Privileged Access Never) if the CPU supports it.
 /// The kernel accesses user memory via physical addresses, so
 /// PAN does not get in the way of copy_to/from_user, but it blocks stray access to EL0-VA.

@@ -10,6 +10,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Early framebuffer marker for no-UART bring-up diagnostics.
+diag-marker = []
+# Skip Qualcomm/UFS/FS probes; keep MMU, fbcon, GIC, timer and the shell.
+safe-mode = []
+
 [dependencies]
 # No external crates.
 

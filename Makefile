@@ -19,6 +19,7 @@ BOOT_PATCH   ?= 2024-12
 STOCK_DIR    ?= stock-boot
 RAMDISK      ?= $(STOCK_DIR)/ramdisk
 BOOT_ARGS    ?=
+FEATURES     ?=
 
 # --- QEMU disk (virtio-mmio) ---
 QEMU_DISK    ?= disk.img
@@ -34,10 +35,10 @@ ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg
 
 build:
-	cargo build --release
+	cargo build --release $(if $(FEATURES),--features $(FEATURES),)
 	$(OBJCOPY) -O binary $(ELF) $(BIN)
 
 run: build
@@ -71,6 +72,16 @@ bootimg:
 		--os_version $(BOOT_OS_VER) --os_patch_level $(BOOT_PATCH) \
 		--out $(BOOT_OUT)
 	@echo "bootimg: $(BOOT_OUT) ready (header v$(BOOT_HEADER), LOAD_BASE=$(SM6375_LOAD_BASE))"
+
+# Diagnostic images for a device without UART.
+diagimg:
+	$(MAKE) bootimg FEATURES=diag-marker BOOT_OUT=boot-diag.img
+
+safeimg:
+	$(MAKE) bootimg FEATURES=safe-mode BOOT_OUT=boot-safe.img
+
+diagsafeimg:
+	$(MAKE) bootimg FEATURES=diag-marker,safe-mode BOOT_OUT=boot-diag-safe.img
 
 # Build a GPT image with an EXT2 partition named rootfs.
 rootfs:
