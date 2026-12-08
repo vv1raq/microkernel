@@ -353,8 +353,16 @@ fn draw_glyph(g: &mut Fb, c: u8) {
             draw_pixel(g, x0 + col as u32, y0 + row as u32, bits & (1 << col) != 0);
         }
     }
-    clean_rect(g, x0, y0, FONT_W as u32, FONT_H as u32);
     g.cx += 1;
+}
+
+fn clean_rows(g: &Fb, y0: u32, y1: u32) {
+    if !g.cached || y1 <= y0 {
+        return;
+    }
+    let start = g.base + y0 as usize * g.stride as usize;
+    let end = g.base + y1 as usize * g.stride as usize;
+    cache::clean_inval_dcache_range(start, end);
 }
 
 /// Regular output (under the shared console lock).
@@ -363,9 +371,12 @@ pub fn write_bytes(bytes: &[u8]) {
     if !g.enabled {
         return;
     }
+    let y0 = g.cy;
     for &b in bytes {
         putc(&mut g, b);
     }
+    let y1 = (g.cy + 1).min(g.rows);
+    clean_rows(&g, y0, y1);
 }
 
 pub fn write_str(s: &str) {
@@ -378,9 +389,12 @@ pub fn emergency_write(s: &str) {
         if !g.enabled {
             return;
         }
+        let y0 = g.cy;
         for &b in s.as_bytes() {
             putc(&mut g, b);
         }
+        let y1 = (g.cy + 1).min(g.rows);
+        clean_rows(&g, y0, y1);
     }
 }
 

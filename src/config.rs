@@ -57,6 +57,7 @@ pub const BOOT_DIAG_MARKER: bool = cfg!(feature = "diag-marker");
 pub const BOOT_SAFE_MODE: bool = cfg!(feature = "safe-mode");
 pub const BOOT_VERBOSE_PROBES: bool = cfg!(feature = "verbose-probes");
 pub const BOOT_FB_TEST: bool = cfg!(feature = "fb-test");
+pub const BOOT_FB_FILL: bool = cfg!(feature = "fb-fill");
 /// veux continuous-splash fallback, used by the diagnostic marker and by
 /// fbcon when the boot DTB does not describe `splash_region`.
 pub const DIAG_FB_BASE: usize = 0x8520_0000;

@@ -71,6 +71,26 @@ fn fb_test_band(base: usize, stride: usize, x0: usize, y0: usize, color: u32) {
     crate::arch::aarch64::cache::clean_inval_dcache_range(start, start + 900 * stride);
 }
 
+/// Fill the whole visible framebuffer with one colour and halt. If the screen
+/// is not uniformly white, the display is not reading this buffer as linear
+/// 32-bit RGB (or the SDE/DSI link is not what we think it is).
+fn fb_fill(dtb: usize, color: u32) {
+    let base = diag_fb_base(dtb);
+    let stride = config::DIAG_FB_WIDTH * 4;
+    for y in 0..config::FB_DEFAULT_HEIGHT as usize {
+        for x in 0..config::DIAG_FB_WIDTH {
+            unsafe {
+                core::ptr::write_volatile((base + y * stride + x * 4) as *mut u32, color);
+            }
+        }
+    }
+    crate::arch::aarch64::cache::clean_inval_dcache_range(
+        base,
+        base + stride * config::FB_DEFAULT_HEIGHT as usize,
+    );
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 /// Framebuffer stride calibration: red band uses 4320, green uses 4352.
 /// The straight one identifies the real stride.
 fn fb_test(dtb: usize) {
@@ -194,6 +214,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         Ok(()) => {
             if config::BOOT_FB_TEST {
                 fb_test(dtb);
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            if config::BOOT_FB_FILL {
+                fb_fill(dtb, 0xffff_ffff);
                 drivers::watchdog::qcom::init(fdt.as_ref());
                 loop {
                     core::hint::spin_loop();

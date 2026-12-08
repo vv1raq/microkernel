@@ -19,6 +19,8 @@ safe-mode = []
 verbose-probes = []
 # Draw a framebuffer stride calibration pattern and halt.
 fb-test = []
+# Fill the whole framebuffer with white and halt.
+fb-fill = []
 
 [dependencies]
 # No external crates.
