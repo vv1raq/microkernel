@@ -89,7 +89,20 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     for r in &nomap[..nn] {
         range::exclude(&mut ram, &mut nram, align_down(r.start, config::PAGE_SIZE), align_up(r.end, config::PAGE_SIZE));
     }
-    range::sort(&mut ram[..nram]);
+    // The bootloader places the kernel at LOAD_BASE even when the boot DTB
+    // still marks that carveout as no-map (veux `hyp@80000000` covers the
+    // whole image). The MMU must map its own text/data, otherwise enabling it
+    // faults on the next instruction fetch. On QEMU the image is already part
+    // of the normal RAM range, so only add it when a no-map exclusion removed
+    // it.
+    let img = mmu::kernel_image();
+    let covered = ram[..nram]
+        .iter()
+        .any(|r| img.start >= r.start && img.end <= r.end);
+    if !covered {
+        let _ = push(&mut ram, &mut nram, img);
+        range::sort(&mut ram[..nram]);
+    }
 
     // MMIO needed immediately: the console UART window (PL011 or GENI) from the DTB.
     let mut devs = [z; 1];
