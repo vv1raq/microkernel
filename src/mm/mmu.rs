@@ -297,6 +297,9 @@ pub fn init(ram: &[Range], devices: &[Range]) -> Result<(), MapError> {
         }
     }
     let _g = PT_LOCK.lock();
+    // Error paths below may leave a partially built table tree allocated in
+    // the PMM; boot treats a failed init as fatal (panic/exit), so no clean-up
+    // is required before shutdown.
     let l0 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     let l1 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     wr(l0 as *mut u64, 0, l1 as u64 | PTE_TABLE);
