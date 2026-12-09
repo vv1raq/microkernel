@@ -232,6 +232,14 @@ impl AddressSpace {
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) self.ttbr0(), options(nostack)) };
     }
 
+    /// Current TTBR0_EL1 value (read-only; used for invariants such as the
+    /// exec-cache-sync one).
+    fn active_ttbr0(&self) -> u64 {
+        let t: u64;
+        unsafe { asm!("mrs {}, ttbr0_el1", out(reg) t, options(nomem, nostack)) };
+        t
+    }
+
     pub(crate) fn overlaps(&self, s: usize, e: usize) -> bool {
         self.vmas[..self.nvma].iter().any(|v| s < v.end && e > v.start)
     }
@@ -497,9 +505,20 @@ impl AddressSpace {
     /// D-cache is cleaned to the point of unification per mapped page (by PA,
     /// which is valid because RAM is identity-mapped), then the I-cache is
     /// invalidated per line inside the loaded range with `ic ivau` followed by
-    /// `dsb ish`. The global `ic ialluis` fallback remains for cases where the
-    /// exact range is not known to be the currently active translation.
+    /// `dsb ish`.
+    ///
+    /// Contract: the maintenance ops take *virtual* addresses interpreted in
+    /// the currently active TTBR0, so `sync_exec` may only be used when the
+    /// owning address space has been activated (`self.activate()` / a thread
+    /// bound to this process). The assertion below catches a missing activation
+    /// in debug builds; release builds must respect the contract at the call
+    /// sites (loader, fork, exec).
     pub fn sync_exec(&mut self, va: usize, len: usize) {
+        debug_assert_eq!(
+            self.active_ttbr0() & mmu::ADDR_MASK,
+            self.l0 as u64,
+            "sync_exec requires this AS to be the active TTBR0_EL1"
+        );
         let end = va + len;
         let mut a = va & !(PAGE_SIZE - 1);
         while a < end {

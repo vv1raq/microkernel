@@ -29,9 +29,9 @@ pub fn clean_dcache_to_pou(start: usize, end: usize) {
 }
 
 /// Invalidate the I-cache for [start, end) by line (matching the D-cache line
-/// granularity of `clean_dcache_to_pou`). Takes virtual addresses: valid while
-/// the owning process's TTBR0_EL1 is the active translation base — which is
-/// always the case when this is called from the exec-sync path.
+/// granularity of `clean_dcache_to_pou`). Takes virtual addresses interpreted
+/// in the currently active TTBR0 — callers must have activated the owning
+/// address space first (see `AddressSpace::sync_exec`).
 pub fn invalidate_icache_range(start: usize, end: usize) {
     let l = dline().max(4);
     let mut a = start & !(l - 1);
