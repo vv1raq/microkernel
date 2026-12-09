@@ -447,7 +447,7 @@ fn fb_span(dtb: usize) {
         if let Some(p) = mm::pmm::alloc_page() {
             let q = p as *mut u32;
             for i in 0..1024 {
-                unsafe { core::ptr::write_volatile(q.add(i), 0xff00_ff00) };
+                unsafe { core::ptr::write_volatile(q.add(i), 0xffff_00ff) };
             }
             crate::arch::aarch64::cache::clean_inval_dcache_range(p, p + 0x1000);
             n += 1;
