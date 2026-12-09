@@ -29,6 +29,8 @@ fb-halt = []
 fb-alpha = []
 # Same bands before/after mm::init to isolate the MMU/cache write path.
 fb-compare = []
+# Full-screen post-MMU fill, depth bands and a PMM-overlap guard.
+fb-span = []
 
 [dependencies]
 # No external crates.

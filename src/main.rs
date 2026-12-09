@@ -414,6 +414,53 @@ fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     diag_fill_base(diag_fb_base(dtb), color, x0, y0, w, h);
 }
 
+/// Post-MMU write-path and scanout-span test, drawn entirely with the proven
+/// `fill_at` path (never through fbcon).
+///
+/// It answers three questions in one flash:
+/// * does a full-screen post-MMU fill cover the whole panel (dark blue);
+/// * are bands at y = 0, 440, 1180 and 2320 (top, 2 MiB, middle, bottom) shown,
+///   so the display really reads all 10.4 MiB of the buffer;
+/// * does the page allocator hand out pages inside the splash region: 16 MiB of
+///   allocated pages are painted magenta, so any overlap shows as bright blocks
+///   on top of the blue.
+///
+/// A final white square is drawn after that to prove writes still land.
+fn fb_span(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    let stride = config::DIAG_FB_WIDTH * 4;
+    let w = config::DIAG_FB_WIDTH;
+    let h = config::FB_DEFAULT_HEIGHT as usize;
+    fill_at(base, stride, 0xff20_1000, 0, 0, w, h);
+    fill_at(base, stride, 0xffff_ffff, 0, 0, w, 40);
+    fill_at(base, stride, 0xffff_ff00, 0, 440, w, 40);
+    fill_at(base, stride, 0xffff_0000, 0, 1180, w, 40);
+    fill_at(base, stride, 0xff00_ff00, 0, 2320, w, 40);
+    fb_text_at(base, stride, 16, 60, 4, 0xffff_ffff, b"TOP Y0");
+    fb_text_at(base, stride, 16, 500, 4, 0xffff_ffff, b"2MB Y480");
+    fb_text_at(base, stride, 16, 1240, 4, 0xffff_ffff, b"MID Y1200");
+    fb_text_at(base, stride, 16, 2340, 4, 0xffff_ffff, b"BOTTOM Y2360");
+    // Allocator guard: paint 16 MiB of freshly allocated pages magenta. If the
+    // splash region is still in the PMM pool, bright blocks appear in the blue.
+    let mut n = 0usize;
+    for _ in 0..4096 {
+        if let Some(p) = mm::pmm::alloc_page() {
+            let q = p as *mut u32;
+            for i in 0..1024 {
+                unsafe { core::ptr::write_volatile(q.add(i), 0xff00_ff00) };
+            }
+            crate::arch::aarch64::cache::clean_inval_dcache_range(p, p + 0x1000);
+            n += 1;
+        }
+    }
+    // A final proven-path write *after* the allocator run.
+    fill_at(base, stride, 0xffff_ffff, 64, 2000, 300, 300);
+    crate::arch::aarch64::cache::clean_inval_dcache_range(base, base + stride * h);
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+    let _ = n;
+}
+
+
 fn diag_marker(dtb: usize) {
     let base = diag_fb_base(dtb);
     DIAG_BASE.store(base, Ordering::Relaxed);
@@ -484,6 +531,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         Ok(()) => {
             if config::BOOT_FB_COMPARE {
                 fb_compare_post(dtb);
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            if config::BOOT_FB_SPAN {
+                fb_span(dtb);
                 drivers::watchdog::qcom::init(fdt.as_ref());
                 loop {
                     core::hint::spin_loop();

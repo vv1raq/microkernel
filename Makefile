@@ -35,7 +35,7 @@ ifdef LOAD_BASE
 export LOAD_BASE
 endif
 
-.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg verboseimg diagverboseimg fbtestimg fbfillimg fbprobeimg fbhaltimg fbalphaimg fbcompareimg
+.PHONY: build run run-el2 clean bootimg unpack-boot disk clean-disk rootfs clean-rootfs diagimg safeimg diagsafeimg verboseimg diagverboseimg fbtestimg fbfillimg fbprobeimg fbhaltimg fbalphaimg fbcompareimg fbspanimg
 
 build:
 	cargo build --release $(if $(FEATURES),--features $(FEATURES),)
@@ -110,6 +110,10 @@ fbalphaimg:
 # Same bands drawn before and after mm::init on the proven splash base.
 fbcompareimg:
 	$(MAKE) bootimg FEATURES=fb-compare BOOT_OUT=boot-fbcmp.img
+
+# Full-screen post-MMU fill, depth bands and a PMM-overlap guard.
+fbspanimg:
+	$(MAKE) bootimg FEATURES=fb-span BOOT_OUT=boot-fbspan.img
 
 # Build a GPT image with an EXT2 partition named rootfs.
 rootfs:

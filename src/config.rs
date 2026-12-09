@@ -82,6 +82,9 @@ pub const BOOT_FB_ALPHA: bool = cfg!(feature = "fb-alpha");
 /// Draw the same bands before and after `mm::init` on the proven splash base to
 /// separate "mm::init clobbers the buffer" from "post-MMU stores do not land".
 pub const BOOT_FB_COMPARE: bool = cfg!(feature = "fb-compare");
+/// Full-screen post-MMU fill plus bands at increasing depth and an allocator
+/// guard, to test the write path, the visible buffer span and PMM overlap.
+pub const BOOT_FB_SPAN: bool = cfg!(feature = "fb-span");
 /// veux continuous-splash fallback, used by the diagnostic marker and by
 /// fbcon when the boot DTB does not describe `splash_region`.
 pub const DIAG_FB_BASE: usize = 0x8520_0000;
