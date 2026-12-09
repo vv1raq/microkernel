@@ -76,6 +76,9 @@ pub const BOOT_FB_PROBE: bool = cfg!(feature = "fb-probe");
 /// of the boot: if the text is clean here but not in a full boot, something
 /// after fbcon is corrupting the framebuffer.
 pub const BOOT_FB_HALT: bool = cfg!(feature = "fb-halt");
+/// Paint four bands, each with exactly one byte set to 0xFF, to find which byte
+/// the SDE treats as alpha. The band that becomes solid black is the alpha byte.
+pub const BOOT_FB_ALPHA: bool = cfg!(feature = "fb-alpha");
 /// veux continuous-splash fallback, used by the diagnostic marker and by
 /// fbcon when the boot DTB does not describe `splash_region`.
 pub const DIAG_FB_BASE: usize = 0x8520_0000;

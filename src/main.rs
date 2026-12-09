@@ -318,6 +318,42 @@ fn fb_probe(fdt: Option<&Fdt>) {
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
+/// Which byte does the SDE treat as alpha? Paint four bands, each with exactly
+/// one byte set to 0xFF and all others 0. The band that appears as solid black
+/// is the alpha byte (alpha = 0xFF, RGB = 0); the other three have alpha = 0
+/// and therefore show the layer underneath.
+fn fb_alpha_test(fdt: Option<&Fdt>) {
+    // Do NOT touch SRCC3_EN here: we want to observe the bootloader's setting.
+    let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
+    let base = pipe.map(|p| p.base).unwrap_or(config::DIAG_FB_BASE);
+    let stride = pipe
+        .map(|p| p.stride as usize)
+        .unwrap_or(config::DIAG_FB_WIDTH * 4);
+    let cands: [u32; 4] = [0xFF00_0000, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF];
+    let names: [&[u8]; 4] = [
+        b"A  FF000000",
+        b"B  00FF0000",
+        b"C  0000FF00",
+        b"D  000000FF",
+    ];
+    fill_at(base, stride, 0x0000_0000, 0, 0, 1080, 100);
+    fb_text_at(
+        base,
+        stride,
+        8,
+        8,
+        2,
+        0xffff_ffff,
+        b"ALPHA TEST: SOLID BLACK BAND = ALPHA BYTE",
+    );
+    for (i, (c, name)) in cands.iter().zip(names.iter()).enumerate() {
+        let y0 = 120 + i * 560;
+        fill_at(base, stride, *c, 0, y0, 1080, 520);
+        fb_text_at(base, stride, 16, y0 + 16, 3, 0xffff_ffff, name);
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 fn diag_fill(dtb: usize, color: u32, x0: usize, y0: usize, w: usize, h: usize) {
     diag_fill_base(diag_fb_base(dtb), color, x0, y0, w, h);
 }
@@ -387,6 +423,13 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
+            if config::BOOT_FB_ALPHA {
+                fb_alpha_test(fdt.as_ref());
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
             if config::BOOT_FB_PROBE {
                 fb_probe(fdt.as_ref());
                 drivers::watchdog::qcom::init(fdt.as_ref());

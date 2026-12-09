@@ -25,6 +25,8 @@ fb-fill = []
 fb-probe = []
 # Stop right after fbcon init (isolates console from the rest of the boot).
 fb-halt = []
+# Identify the SDE alpha byte with four one-byte bands.
+fb-alpha = []
 
 [dependencies]
 # No external crates.
