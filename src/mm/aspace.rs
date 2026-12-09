@@ -82,6 +82,7 @@ fn alloc_asid() -> Option<u16> {
 
 fn free_asid(a: u16) {
     let a = a as usize;
+    debug_assert!(a < config::MAX_ASIDS, "ASID from alloc_asid must be in range");
     ASIDS.lock()[a / 64] &= !(1 << (a % 64));
 }
 
@@ -127,6 +128,12 @@ fn check_prot(prot: u32) -> Result<(), AspaceError> {
     if prot & PROT_WRITE != 0 && prot & PROT_READ == 0 {
         return Err(AspaceError::BadProt);
     }
+    // ARMv8 without FEAT_EPAN also has no execute-only permission for EL0
+    // (AP[3:2]=00 is no access, and there is no XN-only encoding); an X-only
+    // request cannot be satisfied and is rejected like W-only was.
+    if prot & PROT_EXEC != 0 && prot & PROT_READ == 0 {
+        return Err(AspaceError::BadProt);
+    }
     Ok(())
 }
 
@@ -134,10 +141,12 @@ fn check_prot(prot: u32) -> Result<(), AspaceError> {
 ///
 /// Synchronization: every mutating operation takes `&mut self`, so the VMA
 /// list, the page counter and the quota are serialized by Rust's aliasing
-/// rules for a single owner. `lock` additionally serializes page-table walks
-/// and is what `demand_map`/`unmap`/`mprotect`/`map_phys` hold while writing
-/// descriptors, matching the global `PT_LOCK` discipline used for kernel
-/// tables.
+/// rules for a single owner. `AddressSpace` is `Send` but not `Sync`, i.e. a
+/// single instance belongs to a single task/thread: page faults of one task
+/// never race with itself across CPUs through this object. The per-AS
+/// `lock` additionally serializes page-table walks and is what
+/// `demand_map`/`unmap`/`mprotect`/`map_phys` hold while writing descriptors,
+/// matching the global `PT_LOCK` discipline used for kernel tables.
 pub struct AddressSpace {
     l0: usize,
     l1: usize,
@@ -371,8 +380,16 @@ impl AddressSpace {
     fn demand_map(&mut self, va: usize, v: Vma) -> Result<usize, AspaceError> {
         let page = va & !(PAGE_SIZE - 1);
         let _g = self.lock.lock();
-        if mmu::translate(self.l0, page).is_some() {
-            return Err(AspaceError::Permission); // page already exists — protection violation
+        if let Some((pa, d)) = mmu::translate(self.l0, page) {
+            // SMP: another CPU may have installed this page between the fault
+            // delivery and the lock acquisition. On a valid anonymous VMA that is
+            // a *spurious* fault and must be retried, not punished. A descriptor
+            // written by `map_phys` (which does not set SW_OWNED) on an anonymous
+            // VMA is a genuine inconsistency and stays a permission error.
+            if d & SW_OWNED != 0 {
+                return Ok(pa);
+            }
+            return Err(AspaceError::Permission);
         }
         // The quota check is under the same lock as the increment, so two
         // faults can never both pass it and exceed the limit.
@@ -420,6 +437,9 @@ impl AddressSpace {
     }
 
     /// Check that [va, va+len) is covered by VMAs that all carry `prot`.
+    ///
+    /// `len` may be zero (an empty write is a no-op); alignment is not
+    /// required — the caller decides whether byte ranges are allowed.
     pub fn check_user_access(&self, va: usize, len: usize, prot: u32) -> Result<(), AspaceError> {
         let end = va.checked_add(len).ok_or(AspaceError::BadRange)?;
         let mut a = va;
@@ -476,20 +496,19 @@ impl AddressSpace {
     ///
     /// D-cache is cleaned to the point of unification per mapped page (by PA,
     /// which is valid because RAM is identity-mapped), then the I-cache is
-    /// invalidated globally. `invalidate_icache_all` already ends with
-    /// `dsb ish`/`isb`, so the clean is guaranteed to be visible before the
-    /// invalidation. Range invalidation (`ic ivau`) is avoided on purpose:
-    /// it takes the *user* VA, which is only valid while this address space is
-    /// the active TTBR0.
+    /// invalidated per line inside the loaded range with `ic ivau` followed by
+    /// `dsb ish`. The global `ic ialluis` fallback remains for cases where the
+    /// exact range is not known to be the currently active translation.
     pub fn sync_exec(&mut self, va: usize, len: usize) {
+        let end = va + len;
         let mut a = va & !(PAGE_SIZE - 1);
-        while a < va + len {
+        while a < end {
             if let Some((pa, _)) = mmu::translate(self.l0, a) {
                 cache::clean_dcache_to_pou(pa, pa + PAGE_SIZE);
             }
             a += PAGE_SIZE;
         }
-        cache::invalidate_icache_all();
+        cache::invalidate_icache_range(va, end);
     }
 
     pub fn translate(&self, va: usize) -> Option<(usize, u64)> {

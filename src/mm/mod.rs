@@ -76,8 +76,14 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     validate_map(&mut mem[..nm], &rsv[..nr])?;
     nm = range::merge(&mut mem[..nm], nm);
     crate::diag_stage(dtb, 11, 0x0000_ffff); // ranges validated
+    // The kernel image must live inside a described RAM range; otherwise the
+    // PMM could hand out its pages before it is ever mapped.
+    let img = mmu::kernel_image();
+    if !mem[..nm].iter().any(|r| img.start >= r.start && img.end <= r.end) {
+        return Err("kernel image outside described RAM");
+    }
 
-    push(&mut rsv, &mut nr, mmu::kernel_image());
+    push(&mut rsv, &mut nr, img);
     if !pmm::init(&mem[..nm], &rsv[..nr]) {
         return Err("PMM range table overflow (too many memory/reserved regions)");
     }

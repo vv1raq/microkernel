@@ -86,6 +86,7 @@ pub fn run() -> bool {
             check!(ok, a.map_anon(base, PAGE_SIZE, PROT_READ).is_err(), "overlap rejected");
             check!(ok, a.map_anon(base + 0x10_0000, PAGE_SIZE, PROT_WRITE | PROT_EXEC).is_err(), "W^X rejected for user");
             check!(ok, a.map_anon(base + 0x18_0000, PAGE_SIZE, PROT_WRITE).is_err(), "write-only PROT rejected (EL0 has no write-only)");
+            check!(ok, a.map_anon(base + 0x20_0000, PAGE_SIZE, PROT_EXEC).is_err(), "exec-only PROT rejected (EL0 has no execute-only)");
             check!(ok, a.map_anon(0x1000, PAGE_SIZE, PROT_READ).is_err(), "kernel VA rejected");
             check!(ok, a.translate(base).is_none(), "page not present before touch");
             check!(ok, a.handle_fault(base + PAGE_SIZE, true, false).is_ok(), "demand fault creates page");

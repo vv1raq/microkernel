@@ -194,6 +194,8 @@ pub fn init(mem: &[Range], reserved: &[Range]) -> bool {
         let span = max.saturating_sub(min);
         // Reasonable limit: 64M pages (256 GiB of physical address
         // space) => 64 MiB of refcount. For SM6375 this is << 1 MiB.
+        // A single-page RAM range would be degenerate: no refcount table.
+        debug_assert!(span > 0, "RAM range must span at least one page");
         if span != 0 && span <= 64 * 1024 * 1024 {
             let table_pages = (span + PAGE_SIZE - 1) / PAGE_SIZE;
             if let Some(pa) = p.bump(table_pages, 1) {
