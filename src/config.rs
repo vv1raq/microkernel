@@ -71,6 +71,11 @@ pub const BOOT_FB_FILL: bool = cfg!(feature = "fb-fill");
 /// and halt. Produces a photo from which the real base/stride/format can be
 /// read even when the pixels are too corrupted to show fbcon text.
 pub const BOOT_FB_PROBE: bool = cfg!(feature = "fb-probe");
+/// Stop immediately after fbcon initialization (before device probes,
+/// selftests, SMP activity and the shell). Isolates the console from the rest
+/// of the boot: if the text is clean here but not in a full boot, something
+/// after fbcon is corrupting the framebuffer.
+pub const BOOT_FB_HALT: bool = cfg!(feature = "fb-halt");
 /// veux continuous-splash fallback, used by the diagnostic marker and by
 /// fbcon when the boot DTB does not describe `splash_region`.
 pub const DIAG_FB_BASE: usize = 0x8520_0000;

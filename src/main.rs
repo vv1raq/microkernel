@@ -408,6 +408,32 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
             }
             if config::BOOT_FB_CONSOLE && console::fbcon::init(fdt.as_ref()) {
                 kprintln!("fbcon: screen output enabled");
+                kprintln!("fb-halt: console initialized, stopping before probes");
+            }
+            if config::BOOT_FB_HALT {
+                // Prove whether fbcon itself works before the rest of the boot.
+                // The same readout is drawn with the *proven* probe path below
+                // the fbcon text: if the top is noise but this block is clean,
+                // the bug is in fbcon's draw path, not in the display state.
+                let fbase = config::DIAG_FB_BASE;
+                let fstride = config::DIAG_FB_WIDTH * 4;
+                fill_at(fbase, fstride, 0, 0, 1200, config::DIAG_FB_WIDTH, 620);
+                probe_dump(
+                    fbase,
+                    fstride,
+                    1208,
+                    0xffff_ffff,
+                    fdt.as_ref().and_then(crate::drivers::qcom::display::detect_splash),
+                    b"PROVEN PATH AFTER FBCON INIT",
+                );
+                fill_at(fbase, fstride, 0xffff_ffff, 0, 2180, config::DIAG_FB_WIDTH, 50);
+                fill_at(fbase, fstride, 0x00ff_0000, 0, 2230, config::DIAG_FB_WIDTH, 50);
+                fill_at(fbase, fstride, 0x0000_ff00, 0, 2280, config::DIAG_FB_WIDTH, 50);
+                fill_at(fbase, fstride, 0x0000_00ff, 0, 2330, config::DIAG_FB_WIDTH, 50);
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
             }
             if !console::fbcon::enabled() {
                 diag_stage(dtb, 4, 0x00ff_00ff); // mm done, fbcon unavailable

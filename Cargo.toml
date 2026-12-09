@@ -23,6 +23,8 @@ fb-test = []
 fb-fill = []
 # Print live SDE SSPP registers on screen (readable fallback buffer) and halt.
 fb-probe = []
+# Stop right after fbcon init (isolates console from the rest of the boot).
+fb-halt = []
 
 [dependencies]
 # No external crates.
