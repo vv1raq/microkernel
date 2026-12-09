@@ -241,6 +241,11 @@ pub fn is_kernel_mapped(va: usize) -> bool {
 }
 
 /// VA -> (PA, descriptor); handles L1/L2 blocks and L3 pages.
+/// Walk the tables and translate `va`.
+///
+/// Locking: this only reads descriptors. Callers must either hold `PT_LOCK`
+/// (e.g. `is_kernel_mapped`) or operate on an address space whose tables are
+/// stable for the duration (the caller owns its `AddressSpace`).
 pub fn translate(l0: usize, va: usize) -> Option<(usize, u64)> {
     let mut t = l0 as *const u64;
     for level in 0..4 {
@@ -374,6 +379,9 @@ pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
     if end > config::USER_VA_BASE || end <= start {
         return Err(MapError::OutOfRange);
     }
+    // The cache clean at the end uses these addresses as VAs; the kernel is
+    // identity-mapped for RAM, so this is only valid for physical RAM.
+    debug_assert!(pmm::in_ram(start), "remap_normal_nc needs identity-mapped RAM");
     let _g = PT_LOCK.lock();
     let l0 = kernel_l0();
     let mut a = start;

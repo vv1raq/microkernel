@@ -69,11 +69,15 @@ impl Pmm {
     /// Allocate n consecutive pages from the bump area with align-page alignment.
     /// Skipped pages (alignment, tails) go into the free list.
     fn bump(&mut self, n: usize, align: usize) -> Option<usize> {
+        let align_bytes = align.max(1).checked_mul(PAGE_SIZE)?;
+        let span = n.checked_mul(PAGE_SIZE)?;
         while self.cur < self.n {
             let r = self.ranges[self.cur];
             let from = self.cursor.max(r.start);
-            let start = align_up(from, align * PAGE_SIZE);
-            if let Some(end) = start.checked_add(n * PAGE_SIZE) {
+            // `from + align_bytes - 1` must not wrap; a range this close to
+            // the top of the address space simply cannot satisfy the request.
+            let start = from.checked_add(align_bytes - 1)? & !(align_bytes - 1);
+            if let Some(end) = start.checked_add(span) {
                 if end <= r.end {
                     let mut a = from;
                     while a < start {

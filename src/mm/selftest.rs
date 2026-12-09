@@ -45,8 +45,8 @@ pub fn run() -> bool {
         !pmm::free_page(d) && pmm::double_frees() == before + 1,
         "pmm: double-free detected and rejected"
     );
-    let (_, free2) = pmm::stats();
-    check!(ok, free2 == free1, "pmm: double-free did not corrupt free list");
+    let (_, free_df) = pmm::stats();
+    check!(ok, free_df == free1, "pmm: double-free did not corrupt free list");
 
     // --- >4 GiB: addressing and merging ranges from the DTB ---
     check!(
@@ -85,6 +85,7 @@ pub fn run() -> bool {
             check!(ok, a.map_anon(base, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE).is_ok(), "map_anon RW");
             check!(ok, a.map_anon(base, PAGE_SIZE, PROT_READ).is_err(), "overlap rejected");
             check!(ok, a.map_anon(base + 0x10_0000, PAGE_SIZE, PROT_WRITE | PROT_EXEC).is_err(), "W^X rejected for user");
+            check!(ok, a.map_anon(base + 0x18_0000, PAGE_SIZE, PROT_WRITE).is_err(), "write-only PROT rejected (EL0 has no write-only)");
             check!(ok, a.map_anon(0x1000, PAGE_SIZE, PROT_READ).is_err(), "kernel VA rejected");
             check!(ok, a.translate(base).is_none(), "page not present before touch");
             check!(ok, a.handle_fault(base + PAGE_SIZE, true, false).is_ok(), "demand fault creates page");
@@ -125,8 +126,43 @@ pub fn run() -> bool {
         drop(q);
     }
 
-    let (_, free2) = pmm::stats();
-    check!(ok, free0 == free2, "aspace destroy frees all pages (no leak)");
+    // --- VMA split accounting: a full table must reject, not overflow ---
+    if let Ok(mut s) = AddressSpace::new() {
+        let p = config::USER_VA_BASE + 0x50_0000;
+        // Two multi-page VMAs, then fill the remaining slots with single pages,
+        // leaving exactly one free slot.
+        let _ = s.map_anon(p, 4 * PAGE_SIZE, PROT_READ);
+        let _ = s.map_anon(p + 8 * PAGE_SIZE, 4 * PAGE_SIZE, PROT_READ);
+        let mut n = 2usize;
+        while n < config::MAX_MAPPINGS_PER_PROC - 1 {
+            let va = p + 0x20_0000 + n * 2 * PAGE_SIZE;
+            if s.map_anon(va, PAGE_SIZE, PROT_READ).is_err() {
+                break;
+            }
+            n += 1;
+        }
+        check!(
+            ok,
+            n == config::MAX_MAPPINGS_PER_PROC - 1,
+            "aspace: filled VMA slots except one"
+        );
+        // Splitting the first VMA consumes the last slot: allowed.
+        check!(
+            ok,
+            s.unmap(p + PAGE_SIZE, 2 * PAGE_SIZE).is_ok(),
+            "aspace: unmap split uses the last free slot"
+        );
+        // The table is now full; splitting another VMA must fail cleanly.
+        check!(
+            ok,
+            s.unmap(p + 8 * PAGE_SIZE + PAGE_SIZE, 2 * PAGE_SIZE).is_err(),
+            "aspace: split rejected when the VMA table is full"
+        );
+        drop(s);
+    }
+
+    let (_, free_end) = pmm::stats();
+    check!(ok, free0 == free_end, "aspace destroy frees all pages (no leak)");
 
     let (total, free) = pmm::stats();
     kprintln!("  PMM: {} / {} pages free ({} MiB free)", free, total, free * PAGE_SIZE >> 20);

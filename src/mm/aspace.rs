@@ -54,7 +54,20 @@ struct Vma {
 
 const EMPTY_VMA: Vma = Vma { start: 0, end: 0, prot: 0, kind: Kind::Anon };
 
-static ASIDS: SpinLock<[u64; config::MAX_ASIDS / 64]> = SpinLock::new([1, 0, 0, 0]); // ASID 0 is taken
+/// `ASIDS` is a bitmap of allocated ASIDs, one bit per ASID.
+const ASID_WORDS: usize = config::MAX_ASIDS / 64;
+const _: () = assert!(config::MAX_ASIDS % 64 == 0);
+// `enable_on_this_cpu` leaves TCR_EL1.AS = 0, so the hardware only compares
+// 8 bits of TTBR0_EL1.ASID; ids above 255 would alias.
+const _: () = assert!(config::MAX_ASIDS <= 256);
+
+const fn init_asids() -> [u64; ASID_WORDS] {
+    let mut m = [0u64; ASID_WORDS];
+    m[0] = 1; // ASID 0 is taken by the kernel
+    m
+}
+
+static ASIDS: SpinLock<[u64; ASID_WORDS]> = SpinLock::new(init_asids());
 
 fn alloc_asid() -> Option<u16> {
     let mut m = ASIDS.lock();
@@ -75,7 +88,8 @@ fn free_asid(a: u16) {
 fn user_attr(prot: u32) -> u64 {
     let mut a = ATTR_IDX_NORMAL | SH_INNER | AF | NG | PXN;
     if prot & PROT_READ == 0 {
-        // PROT_NONE (or write-only without read): EL0 has no access.
+        // PROT_NONE: EL0 has no access. ARMv8 (without FEAT_EPAN) cannot
+        // express write-only for EL0, so `check_prot` rejects that combination.
         a |= AP_RO_EL1;
     } else if prot & PROT_WRITE != 0 {
         a |= AP_RW_ALL;
@@ -88,6 +102,8 @@ fn user_attr(prot: u32) -> u64 {
     a
 }
 
+/// `len` must be a non-zero multiple of `PAGE_SIZE`, and `va` page-aligned:
+/// the whole address-space API is page-granular.
 fn check_range(va: usize, len: usize) -> Result<usize, AspaceError> {
     if len == 0 || (va | len) & (PAGE_SIZE - 1) != 0 {
         return Err(AspaceError::BadRange);
@@ -104,9 +120,24 @@ fn check_prot(prot: u32) -> Result<(), AspaceError> {
     if prot & !7 != 0 || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0) {
         return Err(AspaceError::BadProt); // W^X for user space too
     }
+    // ARMv8 without FEAT_EPAN has no EL0 write-only permission: AP[2:1]=01 is
+    // read/write. Mapping PROT_WRITE as read-only (the old behaviour) made the
+    // range unusable, so reject the combination explicitly instead of silently
+    // producing an inaccessible page.
+    if prot & PROT_WRITE != 0 && prot & PROT_READ == 0 {
+        return Err(AspaceError::BadProt);
+    }
     Ok(())
 }
 
+/// One process address space.
+///
+/// Synchronization: every mutating operation takes `&mut self`, so the VMA
+/// list, the page counter and the quota are serialized by Rust's aliasing
+/// rules for a single owner. `lock` additionally serializes page-table walks
+/// and is what `demand_map`/`unmap`/`mprotect`/`map_phys` hold while writing
+/// descriptors, matching the global `PT_LOCK` discipline used for kernel
+/// tables.
 pub struct AddressSpace {
     l0: usize,
     l1: usize,
@@ -125,6 +156,10 @@ pub struct AddressSpace {
 impl AddressSpace {
     pub fn new() -> Result<Self, AspaceError> {
         let asid = alloc_asid().ok_or(AspaceError::NoAsid)?;
+        // An ASID can be recycled. `destroy` flushes before freeing it, but a
+        // stale entry from a fault on another CPU would be catastrophic, so
+        // discard any translation tagged with this ASID before first use.
+        mmu::tlb_flush_asid(asid);
         let l0 = match pmm::alloc_page() {
             Some(p) => p,
             None => {
@@ -293,6 +328,7 @@ impl AddressSpace {
                 }
                 (true, true) => {
                     self.vmas[i].end = s;
+                    debug_assert!(self.nvma < self.vmas.len());
                     self.vmas[self.nvma] = Vma { start: e, ..v };
                     self.nvma += 1;
                     i += 1;
@@ -303,9 +339,15 @@ impl AddressSpace {
 
     pub fn unmap(&mut self, va: usize, len: usize) -> Result<(), AspaceError> {
         let end = check_range(va, len)?;
-        // splitting one VMA into two requires a free slot — check in advance
-        let splits = self.vmas[..self.nvma].iter().any(|v| v.start < va && v.end > end);
-        if splits && self.nvma >= config::MAX_MAPPINGS_PER_PROC {
+        // A VMA is split only when it contains the whole unmap range
+        // (`v.start < va && v.end > end`). Disjoint VMAs can never both
+        // contain the same non-empty range, so this is at most one — count it
+        // explicitly anyway so a broken invariant cannot overflow the array.
+        let splits = self.vmas[..self.nvma]
+            .iter()
+            .filter(|v| v.start < va && v.end > end)
+            .count();
+        if self.nvma + splits > config::MAX_MAPPINGS_PER_PROC {
             return Err(AspaceError::TooManyMappings);
         }
         {
@@ -327,13 +369,15 @@ impl AddressSpace {
     }
 
     fn demand_map(&mut self, va: usize, v: Vma) -> Result<usize, AspaceError> {
-        if self.pages >= self.page_limit {
-            return Err(AspaceError::NoMemory);
-        }
         let page = va & !(PAGE_SIZE - 1);
         let _g = self.lock.lock();
         if mmu::translate(self.l0, page).is_some() {
             return Err(AspaceError::Permission); // page already exists — protection violation
+        }
+        // The quota check is under the same lock as the increment, so two
+        // faults can never both pass it and exceed the limit.
+        if self.pages >= self.page_limit {
+            return Err(AspaceError::NoMemory);
         }
         let pa = pmm::alloc_page().ok_or(AspaceError::NoMemory)?; // already zeroed
         if let Err(e) = mmu::map_page(self.l0, page, pa, user_attr(v.prot) | SW_OWNED) {
@@ -375,7 +419,14 @@ impl AddressSpace {
         mmu::translate(self.l0, va).map(|x| x.0).ok_or(AspaceError::NotMapped)
     }
 
-    /// Write data into user memory (bypassing page permissions).
+    /// Write data into user memory.
+    ///
+    /// This deliberately bypasses the VMA's `PROT_*`: it is the loader path
+    /// (ELF segments are written before they can be executed, and some data
+    /// must be placed into regions that are not user-writable). Only
+    /// anonymous pages are demand-allocated; pages that already exist (for
+    /// example shared physical pages) are written in place. Any other caller
+    /// must check `vma_prot` itself if it needs user permissions enforced.
     pub fn write_user(&mut self, va: usize, data: &[u8]) -> Result<(), AspaceError> {
         let mut off = 0;
         while off < data.len() {
@@ -401,6 +452,14 @@ impl AddressSpace {
     }
 
     /// Reconcile the I/D caches after loading code.
+    ///
+    /// D-cache is cleaned to the point of unification per mapped page (by PA,
+    /// which is valid because RAM is identity-mapped), then the I-cache is
+    /// invalidated globally. `invalidate_icache_all` already ends with
+    /// `dsb ish`/`isb`, so the clean is guaranteed to be visible before the
+    /// invalidation. Range invalidation (`ic ivau`) is avoided on purpose:
+    /// it takes the *user* VA, which is only valid while this address space is
+    /// the active TTBR0.
     pub fn sync_exec(&mut self, va: usize, len: usize) {
         let mut a = va & !(PAGE_SIZE - 1);
         while a < va + len {
@@ -466,7 +525,13 @@ impl AddressSpace {
         }
 
         // Rebuild the list: parts outside the range keep their previous protection,
-        // the intersection gets the new one. Each VMA can split into at most 3.
+        // the intersection gets the new one.
+        //
+        // `MAX + 2` is sufficient: a VMA yields three pieces only when it
+        // contains the whole range, and disjoint VMAs allow at most one such
+        // VMA (then there are no other hits). Otherwise every hit adds one
+        // piece and at most two hits can straddle a boundary (the first can
+        // start before `va`, the last can end after `end`).
         let mut out = [EMPTY_VMA; config::MAX_MAPPINGS_PER_PROC + 2];
         let mut n = 0usize;
         for i in 0..self.nvma {
@@ -506,7 +571,10 @@ impl AddressSpace {
             let _g = self.lock.lock();
             let mut a = va;
             while a < end {
-                // Change attributes of already mapped pages while preserving data.
+                // Change attributes of already mapped pages while preserving
+                // data. Pages that are not faulted in yet return `None` and
+                // keep their protection through the VMA: `demand_map` reads it
+                // from the updated VMA when the page is finally created.
                 mmu::set_attr(self.l0, a, user_attr(prot) | SW_OWNED);
                 a += PAGE_SIZE;
             }
