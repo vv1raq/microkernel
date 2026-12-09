@@ -541,6 +541,9 @@ pub fn mdss_version() -> Option<u32> {
 /// them instead of guessing (a wrong stride turns text into diagonal stripes).
 #[derive(Clone, Copy, Default)]
 pub struct SplashPipe {
+    /// MDSS register window (so callers can re-map it for writes).
+    pub mdss_base: usize,
+    pub mdss_size: usize,
     /// SSPP offset inside the MDSS window (from `qcom,sde-sspp-off`).
     pub offset: usize,
     /// `SSPP_SRC0_ADDR` — address of the scanned frame.
@@ -665,6 +668,8 @@ pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
         let out = mmio.r32(off + SSPP_OUT_SIZE);
         let outxy = mmio.r32(off + SSPP_OUT_XY);
         let p = SplashPipe {
+            mdss_base: mmio_base,
+            mdss_size: mmio_size,
             offset: off,
             base: mmio.r32(off + SSPP_SRC0_ADDR) as usize,
             stride: mmio.r32(off + SSPP_SRC_YSTRIDE0) & 0xffff,
@@ -703,4 +708,22 @@ pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
         }
     }
     best
+}
+
+/// Clear `SRCC3_EN` in the live source pipe so the controller treats the
+/// framebuffer as opaque RGB and ignores the alpha byte. Without this, pixels
+/// written as `0x00000000` are fully transparent and the panel shows whatever
+/// is underneath (which looks like RGB noise). Returns the pipe on success.
+pub fn make_pipe_opaque(fdt: &Fdt) -> Option<SplashPipe> {
+    let p = detect_splash(fdt)?;
+    let mmio = Mmio::map(p.mdss_base, p.mdss_size)?;
+    let off = p.offset + SSPP_SRC_FORMAT;
+    let fmt = mmio.r32(off);
+    if fmt & (1 << 8) != 0 {
+        mmio.w32(off, fmt & !(1u32 << 8));
+    }
+    Some(SplashPipe {
+        format: fmt & !(1u32 << 8),
+        ..p
+    })
 }

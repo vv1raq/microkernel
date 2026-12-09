@@ -290,7 +290,9 @@ fn probe_dump(
 /// The image is left on screen, so a single photo reveals the real registers
 /// even if fbcon output is otherwise unreadable.
 fn fb_probe(fdt: Option<&Fdt>) {
-    let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
+    // Clear SRCC3_EN first, otherwise `0x00000000` is transparent and the
+    // "black" report background shows the layer underneath as RGB noise.
+    let pipe = fdt.and_then(crate::drivers::qcom::display::make_pipe_opaque);
     let fbase = config::DIAG_FB_BASE;
     let fstride = config::DIAG_FB_WIDTH * 4;
 
@@ -423,7 +425,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
                     fstride,
                     1208,
                     0xffff_ffff,
-                    fdt.as_ref().and_then(crate::drivers::qcom::display::detect_splash),
+                    fdt.as_ref()
+                        .and_then(crate::drivers::qcom::display::make_pipe_opaque),
                     b"PROVEN PATH AFTER FBCON INIT",
                 );
                 fill_at(fbase, fstride, 0xffff_ffff, 0, 2180, config::DIAG_FB_WIDTH, 50);

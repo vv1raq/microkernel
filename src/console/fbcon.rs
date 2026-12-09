@@ -141,7 +141,10 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     // Ground truth first: the SDE source pipe the bootloader left scanning
     // gives the exact base address, stride, size and pixel format. Guessing
     // any of them (or trusting `simple-framebuffer`) yields diagonal stripes.
-    let pipe = crate::drivers::qcom::display::detect_splash(fdt)
+    // Disable source alpha on the live pipe as well: the bootloader enabled
+    // `SRCC3_EN`, so every pixel we write as 0 (black) is currently transparent
+    // and shows the layer underneath as RGB noise.
+    let pipe = crate::drivers::qcom::display::make_pipe_opaque(fdt)
         .filter(|p| (16..=32).contains(&p.bpp()));
     if let Some(p) = pipe {
         base = p.base;
