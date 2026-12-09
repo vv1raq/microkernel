@@ -36,7 +36,7 @@ pub fn process_create(image_va: usize, image_len: usize) -> SysResult<isize> {
             let n = (image_len - off).min(PAGE_SIZE);
             proc::with_sys(parent, |p| p.read_user_checked(image_va + off, &mut buf[..n]))?;
             // Code is mapped RX; the write bypasses the page permissions.
-            proc::with_sys(child, |p| p.write_user(USER_CODE_BASE + off, &buf[..n]))?;
+            proc::with_sys(child, |p| p.write_user_force(USER_CODE_BASE + off, &buf[..n]))?;
             off += n;
         }
         let _ = proc::with(child, |p| p.sync_exec(USER_CODE_BASE, image_len));

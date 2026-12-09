@@ -55,7 +55,7 @@ fn spawn_in(pid: u16, mode: u64) -> Result<sched::Tid, isize> {
         // Guard page below the stack: a stack overflow hits it
         // instead of someone else's memory.
         p.create_stack_guard(stack_va)?;
-        p.write_user(code_va, code)?;
+        p.write_user_force(code_va, code)?;
         p.sync_exec(code_va, code.len());
         Ok(p.ttbr0())
     })??;

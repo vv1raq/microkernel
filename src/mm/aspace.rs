@@ -419,15 +419,36 @@ impl AddressSpace {
         mmu::translate(self.l0, va).map(|x| x.0).ok_or(AspaceError::NotMapped)
     }
 
-    /// Write data into user memory.
-    ///
-    /// This deliberately bypasses the VMA's `PROT_*`: it is the loader path
-    /// (ELF segments are written before they can be executed, and some data
-    /// must be placed into regions that are not user-writable). Only
-    /// anonymous pages are demand-allocated; pages that already exist (for
-    /// example shared physical pages) are written in place. Any other caller
-    /// must check `vma_prot` itself if it needs user permissions enforced.
+    /// Check that [va, va+len) is covered by VMAs that all carry `prot`.
+    pub fn check_user_access(&self, va: usize, len: usize, prot: u32) -> Result<(), AspaceError> {
+        let end = va.checked_add(len).ok_or(AspaceError::BadRange)?;
+        let mut a = va;
+        while a < end {
+            let v = self.find(a).ok_or(AspaceError::NotMapped)?;
+            if v.prot & prot != prot {
+                return Err(AspaceError::Permission);
+            }
+            a = v.end.min(end);
+        }
+        Ok(())
+    }
+
+    /// Write data into user memory, enforcing the VMA's write permission.
     pub fn write_user(&mut self, va: usize, data: &[u8]) -> Result<(), AspaceError> {
+        self.check_user_access(va, data.len(), PROT_WRITE)?;
+        self.write_user_force(va, data)
+    }
+
+    /// Write data into user memory, bypassing `PROT_*`.
+    ///
+    /// This is the loader/upcall path: ELF segments are written before they
+    /// become executable, signal frames are pushed into a read-only mapping,
+    /// and similar kernel-owned state must reach a region the user cannot
+    /// write. Only anonymous pages are demand-allocated; pages that already
+    /// exist (for example shared physical pages) are written in place. Regular
+    /// syscall paths must use `write_user` (or the checked wrapper in
+    /// `syscall::proc`) instead.
+    pub fn write_user_force(&mut self, va: usize, data: &[u8]) -> Result<(), AspaceError> {
         let mut off = 0;
         while off < data.len() {
             let a = va + off;
@@ -545,6 +566,9 @@ impl AddressSpace {
                 continue;
             }
             if v.start < va {
+                if n >= out.len() {
+                    return Err(AspaceError::TooManyMappings);
+                }
                 out[n] = Vma { end: va, ..v };
                 n += 1;
             }

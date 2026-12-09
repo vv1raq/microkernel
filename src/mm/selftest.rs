@@ -104,7 +104,15 @@ pub fn run() -> bool {
             check!(ok, a.vma_prot(base) == Some(PROT_READ), "partial mprotect updates first page");
             check!(ok, a.vma_prot(base + PAGE_SIZE) == Some(PROT_READ | PROT_WRITE), "neighbouring VMA unchanged");
             let data = [0xabu8; 6000];
-            check!(ok, a.write_user(base + 100, &data).is_ok(), "write_user across pages");
+            // `base` is read-only after the partial mprotect above.
+            check!(ok, a.write_user(base + 100, &data).is_err(), "write_user rejects read-only VMA");
+            check!(ok, a.write_user_force(base + 100, &data).is_ok(), "write_user_force bypasses PROT_READ");
+            check!(ok, a.write_user(base + PAGE_SIZE, &data).is_ok(), "write_user across pages");
+            // An RX mapping may be written only through the forcing path.
+            let rx = base + 0x28_0000;
+            check!(ok, a.map_anon(rx, PAGE_SIZE, PROT_READ | PROT_EXEC).is_ok(), "map_anon RX");
+            check!(ok, a.write_user(rx, &[0u8; 4]).is_err(), "write_user rejects RX mapping");
+            check!(ok, a.write_user_force(rx, &[0u8; 4]).is_ok(), "write_user_force writes RX mapping");
             let mut back = [0u8; 6000];
             check!(ok, a.read_user(base + 100, &mut back).is_ok() && back == data, "read_user matches");
             check!(ok, a.unmap(base + PAGE_SIZE, PAGE_SIZE).is_ok() && a.translate(base + PAGE_SIZE).is_none(), "unmap middle page");

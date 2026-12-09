@@ -373,6 +373,11 @@ impl Process {
         self.asp.write_user(va, data).map_err(errno_from_asp)
     }
 
+    /// Write to user memory regardless of `PROT_*` (loader/upcall paths).
+    pub fn write_user_force(&mut self, va: usize, data: &[u8]) -> SysResult<()> {
+        self.asp.write_user_force(va, data).map_err(errno_from_asp)
+    }
+
     pub fn read_user(&mut self, va: usize, out: &mut [u8]) -> SysResult<()> {
         self.asp.read_user(va, out).map_err(errno_from_asp)
     }
@@ -425,7 +430,6 @@ impl Process {
     }
 
     pub fn write_user_checked(&mut self, va: usize, data: &[u8]) -> SysResult<()> {
-        self.check_range_prot(va, data.len(), PROT_WRITE)?;
         self.write_user(va, data)
     }
 
@@ -551,7 +555,7 @@ impl Process {
         self.asp
             .map_anon(va, PAGE_SIZE, PROT_READ | PROT_EXEC)
             .map_err(errno_from_asp)?;
-        self.write_user(va, super::signal::RESTORER_CODE)?;
+        self.write_user_force(va, super::signal::RESTORER_CODE)?;
         self.sync_exec(va, super::signal::RESTORER_CODE.len());
         self.sig_restorer = true;
         Ok(va)
