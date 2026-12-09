@@ -141,10 +141,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     // Ground truth first: the SDE source pipe the bootloader left scanning
     // gives the exact base address, stride, size and pixel format. Guessing
     // any of them (or trusting `simple-framebuffer`) yields diagonal stripes.
-    // Disable source alpha on the live pipe as well: the bootloader enabled
-    // `SRCC3_EN`, so every pixel we write as 0 (black) is currently transparent
-    // and shows the layer underneath as RGB noise.
-    let pipe = crate::drivers::qcom::display::make_pipe_opaque(fdt)
+    let pipe = crate::drivers::qcom::display::detect_splash(fdt)
         .filter(|p| (16..=32).contains(&p.bpp()));
     if let Some(p) = pipe {
         base = p.base;
@@ -280,12 +277,9 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         cy: 0,
     };
     // If the live pipe blends the alpha channel, plain 0 is fully transparent
-    // and the old splash content would show through. Use opaque black instead.
-    if let Some(p) = pipe {
-        if bpp == 32 && p.alpha_enabled() {
-            fb.bg = 0xffu32 << (p.alpha_byte() * 8);
-        }
-    }
+    // and the old splash content would show through. Use the format's opaque
+    // black instead (ARGB8888 on this panel -> 0xFF000000).
+    fb.bg = crate::drivers::qcom::display::opaque_black(pipe);
     // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;

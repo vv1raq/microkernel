@@ -710,20 +710,21 @@ pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
     best
 }
 
-/// Clear `SRCC3_EN` in the live source pipe so the controller treats the
-/// framebuffer as opaque RGB and ignores the alpha byte. Without this, pixels
-/// written as `0x00000000` are fully transparent and the panel shows whatever
-/// is underneath (which looks like RGB noise). Returns the pipe on success.
-pub fn make_pipe_opaque(fdt: &Fdt) -> Option<SplashPipe> {
-    let p = detect_splash(fdt)?;
-    let mmio = Mmio::map(p.mdss_base, p.mdss_size)?;
-    let off = p.offset + SSPP_SRC_FORMAT;
-    let fmt = mmio.r32(off);
-    if fmt & (1 << 8) != 0 {
-        mmio.w32(off, fmt & !(1u32 << 8));
+/// The 32-bit word that is opaque black for the pipe's current format.
+///
+/// The bootloader leaves `SRCC3_EN` set (see `alpha_enabled`), so the pixel's
+/// alpha byte is blended. `SSPP_SRC_FORMAT` is double-buffered and only latches
+/// on a CTL flush/commit that we do not control, so writing the register has no
+/// effect on the running pipe. Instead we write pixels whose alpha byte is
+/// already `0xFF`. `detect_splash` decodes the real byte position from
+/// `SSPP_SRC_UNPACK_PATTERN` (for the live ARGB8888 pipe this is byte 3).
+pub fn opaque_black(pipe: Option<SplashPipe>) -> u32 {
+    match pipe {
+        Some(p) if p.bpp() == 32 && p.alpha_enabled() => 0xffu32 << (p.alpha_byte() * 8),
+        // Alpha disabled: the value is plain black in every byte order.
+        _ => 0,
     }
-    Some(SplashPipe {
-        format: fmt & !(1u32 << 8),
-        ..p
-    })
 }
+
+/// White is opaque for any alpha-byte position, so it is always safe.
+pub const OPAQUE_WHITE: u32 = 0xffff_ffff;

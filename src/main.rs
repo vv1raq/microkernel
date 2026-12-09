@@ -290,14 +290,13 @@ fn probe_dump(
 /// The image is left on screen, so a single photo reveals the real registers
 /// even if fbcon output is otherwise unreadable.
 fn fb_probe(fdt: Option<&Fdt>) {
-    // Clear SRCC3_EN first, otherwise `0x00000000` is transparent and the
-    // "black" report background shows the layer underneath as RGB noise.
-    let pipe = fdt.and_then(crate::drivers::qcom::display::make_pipe_opaque);
+    let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
+    let bg = crate::drivers::qcom::display::opaque_black(pipe);
     let fbase = config::DIAG_FB_BASE;
     let fstride = config::DIAG_FB_WIDTH * 4;
 
-    // Black background for the report on the proven buffer.
-    fill_at(fbase, fstride, 0, 0, 0, config::DIAG_FB_WIDTH, 620);
+    // Opaque black background for the report on the proven buffer.
+    fill_at(fbase, fstride, bg, 0, 0, config::DIAG_FB_WIDTH, 620);
     // Horizontal colour bars at the bottom: if these are straight and touch the
     // panel edges, the proven base/stride is exactly what SDE scans.
     fill_at(fbase, fstride, 0xffff_ffff, 0, 2180, config::DIAG_FB_WIDTH, 50);
@@ -311,17 +310,22 @@ fn fb_probe(fdt: Option<&Fdt>) {
     if let Some(p) = pipe {
         let sane = p.base >= 0x8000_0000 && p.base < 0xa000_0000 && p.stride >= 1024;
         if sane && (p.base != fbase || p.stride as usize != fstride) {
-            fill_at(p.base, p.stride as usize, 0, 0, 700, config::DIAG_FB_WIDTH, 620);
+            fill_at(p.base, p.stride as usize, bg, 0, 700, config::DIAG_FB_WIDTH, 620);
             probe_dump(p.base, p.stride as usize, 708, 0x00ff_4040, pipe, b"DETECTED BUFFER");
         }
     }
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
-/// Which byte does the SDE treat as alpha? Paint four bands, each with exactly
-/// one byte set to 0xFF and all others 0. The band that appears as solid black
-/// is the alpha byte (alpha = 0xFF, RGB = 0); the other three have alpha = 0
-/// and therefore show the layer underneath.
+/// Identify how the SDE treats the source alpha byte, without ever relying on
+/// an "opaque" background that might itself be transparent.
+///
+/// The whole screen is first filled with `0xFFFFFFFF`: white is opaque for *
+/// any* alpha-byte position, so if the screen is not white afterwards the
+/// write path (not alpha) is broken. Then four bands are drawn over it, each
+/// with exactly one byte set to `0xFF` and the other three `0`. Whatever the
+/// alpha byte is, exactly one band has alpha `0xFF` with RGB `0` and therefore
+/// renders as solid black; the other three have alpha `0` and stay white.
 fn fb_alpha_test(fdt: Option<&Fdt>) {
     // Do NOT touch SRCC3_EN here: we want to observe the bootloader's setting.
     let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
@@ -329,28 +333,36 @@ fn fb_alpha_test(fdt: Option<&Fdt>) {
     let stride = pipe
         .map(|p| p.stride as usize)
         .unwrap_or(config::DIAG_FB_WIDTH * 4);
+    let (w, h) = (1080usize, 2400usize);
+
+    fill_at(base, stride, 0xffff_ffff, 0, 0, w, h);
+
     let cands: [u32; 4] = [0xFF00_0000, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF];
     let names: [&[u8]; 4] = [
-        b"A  FF000000",
-        b"B  00FF0000",
-        b"C  0000FF00",
-        b"D  000000FF",
+        b"A FF000000",
+        b"B 00FF0000",
+        b"C 0000FF00",
+        b"D 000000FF",
     ];
-    fill_at(base, stride, 0x0000_0000, 0, 0, 1080, 100);
+    let band_h = 400usize;
+    for i in 0..4 {
+        let y0 = 700 + i * band_h;
+        fill_at(base, stride, cands[i], 0, y0, w, band_h - 24);
+        fb_text_at(base, stride, 24, y0 + 24, 4, 0xffff_ffff, names[i]);
+    }
+    // Header in black over the white area: black-on-white proves that an
+    // alpha-0xFF black really is black (in the correct byte position).
     fb_text_at(
         base,
         stride,
-        8,
-        8,
-        2,
-        0xffff_ffff,
-        b"ALPHA TEST: SOLID BLACK BAND = ALPHA BYTE",
+        24,
+        24,
+        4,
+        0xff00_0000,
+        b"ALPHA TEST: WHITE SCREEN + ONE BLACK BAND",
     );
-    for (i, (c, name)) in cands.iter().zip(names.iter()).enumerate() {
-        let y0 = 120 + i * 560;
-        fill_at(base, stride, *c, 0, y0, 1080, 520);
-        fb_text_at(base, stride, 16, y0 + 16, 3, 0xffff_ffff, name);
-    }
+    // Flush everything (including the text) to DRAM for the display engine.
+    crate::arch::aarch64::cache::clean_inval_dcache_range(base, base + stride * h);
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
@@ -460,16 +472,19 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
                 // The same readout is drawn with the *proven* probe path below
                 // the fbcon text: if the top is noise but this block is clean,
                 // the bug is in fbcon's draw path, not in the display state.
+                let pipe = fdt
+                    .as_ref()
+                    .and_then(crate::drivers::qcom::display::detect_splash);
+                let bg = crate::drivers::qcom::display::opaque_black(pipe);
                 let fbase = config::DIAG_FB_BASE;
                 let fstride = config::DIAG_FB_WIDTH * 4;
-                fill_at(fbase, fstride, 0, 0, 1200, config::DIAG_FB_WIDTH, 620);
+                fill_at(fbase, fstride, bg, 0, 1200, config::DIAG_FB_WIDTH, 620);
                 probe_dump(
                     fbase,
                     fstride,
                     1208,
                     0xffff_ffff,
-                    fdt.as_ref()
-                        .and_then(crate::drivers::qcom::display::make_pipe_opaque),
+                    pipe,
                     b"PROVEN PATH AFTER FBCON INIT",
                 );
                 fill_at(fbase, fstride, 0xffff_ffff, 0, 2180, config::DIAG_FB_WIDTH, 50);
