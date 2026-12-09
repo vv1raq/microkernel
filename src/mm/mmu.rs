@@ -24,6 +24,10 @@ pub const PTE_BLOCK: u64 = 0b01;
 
 pub const ATTR_IDX_DEVICE: u64 = 0 << 2;
 pub const ATTR_IDX_NORMAL: u64 = 1 << 2;
+/// Normal Non-Cacheable (MAIR attr index 2 = `0x44`). Every store reaches the
+/// point of coherency in program order, which is what a non-coherent DMA master
+/// such as MDSS needs from a framebuffer.
+pub const ATTR_IDX_NORMAL_NC: u64 = 2 << 2;
 pub const AP_RW_EL1: u64 = 0 << 6;
 pub const AP_RW_ALL: u64 = 1 << 6;
 pub const AP_RO_EL1: u64 = 2 << 6;
@@ -41,6 +45,7 @@ pub const ATTR_KERNEL_RW: u64 = ATTR_IDX_NORMAL | AP_RW_EL1 | SH_INNER | AF | PX
 pub const ATTR_KERNEL_RX: u64 = ATTR_IDX_NORMAL | AP_RO_EL1 | SH_INNER | AF | UXN;
 pub const ATTR_KERNEL_RO: u64 = ATTR_IDX_NORMAL | AP_RO_EL1 | SH_INNER | AF | PXN | UXN;
 pub const ATTR_DEVICE: u64 = ATTR_IDX_DEVICE | AP_RW_EL1 | SH_OUTER | AF | PXN | UXN;
+pub const ATTR_KERNEL_NC: u64 = ATTR_IDX_NORMAL_NC | AP_RW_EL1 | SH_OUTER | AF | PXN | UXN;
 
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -349,6 +354,78 @@ fn map_device_locked(l0: usize, pa: usize, size: usize) -> Result<(), MapError> 
 pub fn map_device(pa: usize, size: usize) -> Result<(), MapError> {
     let _g = PT_LOCK.lock();
     map_device_locked(kernel_l0(), pa, size)
+}
+
+/// Remap `[pa, pa + size)` as Normal Non-Cacheable 4 KiB pages.
+///
+/// RAM is mapped Normal WB during `mm::init`, which is correct for the CPU but
+/// wrong for a framebuffer that a non-coherent DMA master (MDSS) scans: dirty
+/// WB lines only reach DRAM if every clean is complete. `Device-nGnRnE` is not
+/// a substitute either, because unaligned/vector stores are not allowed there
+/// and fault (the panel then shows garbage). Normal NC keeps unaligned access
+/// legal and publishes every store to DRAM without cache maintenance.
+///
+/// A 2 MiB block is split into 512 pages, preserving its original attributes;
+/// missing tables are created and missing pages are identity-mapped.
+pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
+    let end_pa = pa.checked_add(size).ok_or(MapError::OutOfRange)?;
+    let start = align_down(pa, PAGE_SIZE);
+    let end = align_up(end_pa, PAGE_SIZE);
+    if end > config::USER_VA_BASE || end <= start {
+        return Err(MapError::OutOfRange);
+    }
+    let _g = PT_LOCK.lock();
+    let l0 = kernel_l0();
+    let mut a = start;
+    while a < end {
+        let t1 = next_table(l0 as *mut u64, idx(a, 0), true)?;
+        let t2 = next_table(t1, idx(a, 1), true)?;
+        let i2 = idx(a, 2);
+        let mut e2 = rd(t2, i2);
+        if e2 & 1 == 0 {
+            // Nothing mapped here (for example a `no-map` carveout): install an
+            // empty L3 table and let the loop below create the NC pages.
+            let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
+            wr(t2, i2, table as u64 | PTE_TABLE);
+            dsb_ishst();
+            e2 = table as u64 | PTE_TABLE;
+        }
+        if e2 & 3 == 1 {
+            // 2 MiB block: split it into 512 pages with the same attributes so
+            // the rest of the block keeps its original mapping.
+            let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
+            let block = (e2 & ADDR_MASK) as usize;
+            let keep = e2 & !ADDR_MASK & !0x3;
+            for k in 0..512 {
+                wr(
+                    table,
+                    k,
+                    ((block + k * PAGE_SIZE) as u64 & ADDR_MASK) | keep | PTE_PAGE,
+                );
+            }
+            wr(t2, i2, table as u64 | PTE_TABLE);
+            dsb_ishst();
+        } else if e2 & 3 != 3 {
+            return Err(MapError::NotMapped);
+        }
+        let l3 = (rd(t2, i2) & ADDR_MASK) as *mut u64;
+        let i3 = idx(a, 3);
+        let page = rd(l3, i3);
+        let pa_page = if page & 3 == 3 {
+            page & ADDR_MASK
+        } else {
+            // Not mapped yet: identity-map the page so the buffer is usable.
+            a as u64 & ADDR_MASK
+        };
+        wr(l3, i3, pa_page | ATTR_KERNEL_NC | PTE_PAGE);
+        a += PAGE_SIZE;
+    }
+    dsb_ishst();
+    tlb_flush_all();
+    // Drop any dirty Normal-WB lines for these physical pages before MDSS reads
+    // them as a non-coherent master.
+    cache::clean_inval_dcache_range(start, end);
+    Ok(())
 }
 
 /// Enable the MMU on the current CPU (also used by secondary cores).

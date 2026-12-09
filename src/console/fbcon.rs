@@ -61,6 +61,13 @@ fn align_up(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
+/// Drain the CPU write buffer. Normal NC memory needs no cache clean, but the
+/// buffered stores must reach the bus before MDSS fetches the next frame.
+#[inline(always)]
+fn flush_wc() {
+    unsafe { core::arch::asm!("dsb st", options(nostack)) };
+}
+
 /// Parse `fbcon=WxH-BPP@HEX[,STRIDE]` / `fbcon=off`.
 fn parse_bootarg(args: Option<&str>) -> Option<(u32, u32, u32, usize, Option<u32>, bool)> {
     let args = args?;
@@ -243,19 +250,16 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         }
     }
 
-    // splash lives in RAM and is already identity-mapped (Normal WB); simplefb
-    // may be in no-map, in which case we map it as Device. `map_device` treats
-    // an existing mapping as success, so query the kernel map explicitly:
-    // otherwise fbcon would skip D-cache cleaning and MDSS would keep reading
-    // the stale splash image.
-    let mapped_ram = crate::mm::pmm::in_ram(base) && mmu::is_kernel_mapped(base);
-    let cached = mapped_ram;
-    if !mapped_ram {
-        match mmu::map_device(base, need.max(0x1000)) {
-            Ok(()) | Err(mmu::MapError::Exists) | Err(mmu::MapError::Conflict) => {}
-            Err(_) => return false,
-        }
+    // MDSS is a non-coherent DMA master: it reads DRAM, so a Normal WB mapping
+    // only works if every dirty line is cleaned, and a Device-nGnRnE mapping
+    // rejects the unaligned/vector stores that memcpy/byte fills emit (the
+    // panel then shows garbage). Map the whole framebuffer Normal NC instead:
+    // stores reach DRAM in order, unaligned access stays legal, and no cache
+    // maintenance is required.
+    if mmu::remap_normal_nc(base, need.max(0x1000)).is_err() {
+        return false;
     }
+    let cached = false;
 
     let mut fb = Fb {
         enabled: true,
@@ -348,6 +352,7 @@ fn fill_bg(fb: &Fb, addr: usize, len: usize) {
     } else {
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
+    flush_wc();
 }
 
 fn clear_fb(fb: &Fb) {
@@ -367,6 +372,7 @@ fn scroll(g: &mut Fb) {
     if g.cached {
         cache::clean_inval_dcache_range(g.base, g.base + total);
     }
+    flush_wc();
     g.cy = g.rows.saturating_sub(1);
 }
 
@@ -436,6 +442,7 @@ pub fn write_bytes(bytes: &[u8]) {
     }
     let y1 = (g.cy + 1).min(g.rows);
     clean_rows(&g, y0, y1);
+    flush_wc();
 }
 
 pub fn write_str(s: &str) {
@@ -454,6 +461,7 @@ pub fn emergency_write(s: &str) {
         }
         let y1 = (g.cy + 1).min(g.rows);
         clean_rows(&g, y0, y1);
+        flush_wc();
     }
 }
 
