@@ -145,11 +145,16 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
 
     let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) =
         (0u32, 0u32, 32u32, 0usize, 0usize, None);
-    // Ground truth first: the SDE source pipe the bootloader left scanning
-    // gives the exact base address, stride, size and pixel format. Guessing
-    // any of them (or trusting `simple-framebuffer`) yields diagonal stripes.
-    let pipe = crate::drivers::qcom::display::detect_splash(fdt)
-        .filter(|p| (16..=32).contains(&p.bpp()));
+    // Ground truth: the DT splash region is the buffer the bootloader really
+    // scanned — the early stage squares at 0x8520_0000 prove it. The live SSPP
+    // is trusted only when it agrees with that proven base and pitch; on this
+    // device it sometimes reports a different address (or another SSPP channel)
+    // and writing there leaves the panel full of fine colored "snow".
+    let proven_base = splash.map(|(b, _)| b).unwrap_or(config::FB_FALLBACK_BASE);
+    let proven_stride = config::FB_DEFAULT_WIDTH * config::FB_DEFAULT_BPP / 8;
+    let pipe = crate::drivers::qcom::display::detect_splash(fdt).filter(|p| {
+        (16..=32).contains(&p.bpp()) && p.base == proven_base && p.stride >= proven_stride
+    });
     if let Some(p) = pipe {
         base = p.base;
         w = p.src_w;
@@ -166,7 +171,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         w = config::FB_DEFAULT_WIDTH;
         h = config::FB_DEFAULT_HEIGHT;
         bpp = config::FB_DEFAULT_BPP;
-        stride_override = Some(w * bpp / 8);
+        stride_override = Some(proven_stride);
     } else if let Some((b, s, sw, sh, ss, _fmt)) = simple {
         base = b;
         size = s;
@@ -253,13 +258,16 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     // MDSS is a non-coherent DMA master: it reads DRAM, so a Normal WB mapping
     // only works if every dirty line is cleaned, and a Device-nGnRnE mapping
     // rejects the unaligned/vector stores that memcpy/byte fills emit (the
-    // panel then shows garbage). Map the whole framebuffer Normal NC instead:
-    // stores reach DRAM in order, unaligned access stays legal, and no cache
-    // maintenance is required.
+    // panel then shows garbage). Map the whole framebuffer Normal NC so stores
+    // reach DRAM in order and unaligned access stays legal.
     if mmu::remap_normal_nc(base, need.max(0x1000)).is_err() {
         return false;
     }
-    let cached = false;
+    // Keep explicit D-cache cleaning as well. On hardware the NC remap alone
+    // did not remove the snow, which means the old WB mapping was still in
+    // effect for some writes; cleaning covers that case and is harmless (a
+    // no-op) when the mapping really is Non-Cacheable.
+    let cached = true;
 
     let mut fb = Fb {
         enabled: true,
@@ -280,17 +288,19 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         cx: 0,
         cy: 0,
     };
-    // If the live pipe blends the alpha channel, plain 0 is fully transparent
-    // and the old splash content would show through. Use the format's opaque
-    // black instead (ARGB8888 on this panel -> 0xFF000000).
-    fb.bg = crate::drivers::qcom::display::opaque_black(pipe);
+    // The live ARGB8888 pipe blends the pixel alpha, so 0x00000000 is fully
+    // transparent and the old (clobbered) memory shows through as colored snow.
+    // 0xFF000000 is opaque black in that format and also plain black when alpha
+    // blending is disabled, so it is safe either way.
+    fb.bg = if bpp == 32 { 0xff00_0000 } else { 0 };
     // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;
     fb.cx = 0;
     *FB.lock() = fb;
     // Screen-visible proof of the detection result (row y=300):
-    // yellow = live SDE pipe decoded, red = not found/usable.
+    // yellow = live SSPP agrees with the proven splash base/pitch, red = using
+    // the DT splash region / veux fallback instead.
     crate::diag_stage_abs(20, if pipe.is_some() { 0x00ff_ff00 } else { 0x00ff_0000 });
     if let Some(p) = pipe {
         crate::kprintln!(

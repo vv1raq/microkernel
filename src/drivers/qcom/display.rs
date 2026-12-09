@@ -4,6 +4,7 @@
 //! framebuffer console can draw immediately. This module registers the blocks,
 //! enables the dispcc branches/GDSC/reset and panel AVDD, and reports the MDSS
 //! and DSI PHY revisions. A full modeset/SDE pipe is still a separate port.
+use crate::config;
 use crate::drivers::mmio::Mmio;
 use crate::drivers::qcom::{iommu, pinctrl};
 use crate::fdt::Fdt;
@@ -588,8 +589,12 @@ impl SplashPipe {
     }
 
     /// Frame format field: zero is linear; UBWC/other compression is not.
+    ///
+    /// In `SSPP_SRC_FORMAT` the `FRAME_FORMAT` field is `[17:16]`; bits `[31:30]`
+    /// are the tile/UBWC-mode bits. Either being non-zero means the buffer is
+    /// not plain linear, so the CPU cannot simply write pixels into it.
     pub fn linear(&self) -> bool {
-        (self.format >> 30) & 0x3 == 0
+        ((self.format >> 16) & 0x3) == 0 && ((self.format >> 30) & 0x3) == 0
     }
 
     /// `SRCC3_EN`: the third channel is blended as alpha instead of ignored.
@@ -685,7 +690,15 @@ pub fn detect_splash(fdt: &Fdt) -> Option<SplashPipe> {
             unpack: mmio.r32(off + SSPP_SRC_UNPACK_PATTERN),
             op_mode: mmio.r32(off + SSPP_SRC_OP_MODE),
         };
-        if !p.active() || !p.linear() || !pmm::in_ram(p.base) {
+        // Only the full-screen pipe is the splash scanout. Service or
+        // uninitialized SSPP channels (cursor, overlay, writeback) can report a
+        // plausible but unrelated base/stride/bpp; selecting one makes fbcon
+        // overwrite the wrong buffer and the panel shows colored "snow".
+        let fullscreen = p.src_w == config::FB_DEFAULT_WIDTH
+            && p.src_h == config::FB_DEFAULT_HEIGHT
+            && p.bpp() == 32
+            && p.stride >= p.src_w * 4;
+        if !p.active() || !p.linear() || !fullscreen || !pmm::in_ram(p.base) {
             continue;
         }
         // Prefer the pipe that reads the splash region, then the largest one.
