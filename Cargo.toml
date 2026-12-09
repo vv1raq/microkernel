@@ -27,6 +27,8 @@ fb-probe = []
 fb-halt = []
 # Identify the SDE alpha byte with four one-byte bands.
 fb-alpha = []
+# Same bands before/after mm::init to isolate the MMU/cache write path.
+fb-compare = []
 
 [dependencies]
 # No external crates.

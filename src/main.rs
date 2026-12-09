@@ -327,13 +327,13 @@ fn fb_probe(fdt: Option<&Fdt>) {
 /// alpha byte is, exactly one band has alpha `0xFF` with RGB `0` and therefore
 /// renders as solid black; the other three have alpha `0` and stay white.
 fn fb_alpha_test(fdt: Option<&Fdt>) {
-    // Do NOT touch SRCC3_EN here: we want to observe the bootloader's setting.
-    let pipe = fdt.and_then(crate::drivers::qcom::display::detect_splash);
-    let base = pipe.map(|p| p.base).unwrap_or(config::DIAG_FB_BASE);
-    let stride = pipe
-        .map(|p| p.stride as usize)
-        .unwrap_or(config::DIAG_FB_WIDTH * 4);
-    let (w, h) = (1080usize, 2400usize);
+    // Use the hard-coded splash base that all readable text was drawn at, not
+    // the value decoded from the live pipe: if `detect_splash` picks the wrong
+    // pipe, this test must not inherit that mistake.
+    let _ = fdt;
+    let base = config::DIAG_FB_BASE;
+    let stride = config::DIAG_FB_WIDTH * 4;
+    let (w, h) = (config::DIAG_FB_WIDTH, 2400usize);
 
     fill_at(base, stride, 0xffff_ffff, 0, 0, w, h);
 
@@ -363,6 +363,50 @@ fn fb_alpha_test(fdt: Option<&Fdt>) {
     );
     // Flush everything (including the text) to DRAM for the display engine.
     crate::arch::aarch64::cache::clean_inval_dcache_range(base, base + stride * h);
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+/// A/B test that answers "why did the early squares look fine, but everything
+/// drawn after `mm::init` looks like noise".
+///
+/// The early markers are drawn with the MMU and D-cache *off*, so their stores
+/// go straight to DRAM. After `mm::init` the MMU and D-cache are on, so a store
+/// only reaches DRAM after a cache clean. This draws the same bands on the same
+/// proven address both before and after `mm::init`:
+/// * top bands (PRE) survive if `mm::init` does not clobber the splash buffer;
+/// * lower bands (POST) show whether post-MMU stores reach the display.
+///
+/// Both use the hard-coded splash base, never `detect_splash`, so a wrong pipe
+/// cannot be the explanation here.
+fn fb_compare_pre(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    let stride = config::DIAG_FB_WIDTH * 4;
+    let w = config::DIAG_FB_WIDTH;
+    fill_at(base, stride, 0xffff_ffff, 0, 0, w, 150);
+    fb_text_at(base, stride, 16, 40, 4, 0xff00_0000, b"PRE-MMU WHITE");
+    fill_at(base, stride, 0xffff_0000, 0, 150, w, 150);
+    fb_text_at(base, stride, 16, 190, 4, 0xffff_ffff, b"PRE-MMU RED");
+    fill_at(base, stride, 0xff00_ff00, 0, 300, w, 150);
+    fb_text_at(base, stride, 16, 340, 4, 0xffff_ffff, b"PRE-MMU GREEN");
+    crate::arch::aarch64::cache::clean_inval_dcache_range(base, base + stride * 450);
+}
+
+fn fb_compare_post(dtb: usize) {
+    let base = diag_fb_base(dtb);
+    let stride = config::DIAG_FB_WIDTH * 4;
+    let w = config::DIAG_FB_WIDTH;
+    fill_at(base, stride, 0xffff_ffff, 0, 500, w, 150);
+    fb_text_at(base, stride, 16, 540, 4, 0xff00_0000, b"POST-MMU WHITE");
+    fill_at(base, stride, 0xffff_0000, 0, 650, w, 150);
+    fb_text_at(base, stride, 16, 690, 4, 0xffff_ffff, b"POST-MMU RED");
+    fill_at(base, stride, 0xff00_ff00, 0, 800, w, 150);
+    fb_text_at(base, stride, 16, 840, 4, 0xffff_ffff, b"POST-MMU GREEN");
+    // Opaque black (ARGB8888 alpha byte) vs white: both must be flat.
+    fill_at(base, stride, 0xff00_0000, 0, 1000, w, 300);
+    fb_text_at(base, stride, 16, 1080, 4, 0xffff_ffff, b"BLACK 0xFF000000");
+    fill_at(base, stride, 0xffff_ffff, 0, 1350, w, 300);
+    fb_text_at(base, stride, 16, 1430, 4, 0xff00_0000, b"WHITE 0xFFFFFFFF");
+    crate::arch::aarch64::cache::clean_inval_dcache_range(base, base + stride * 1650);
     unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
@@ -433,8 +477,18 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     diag_stage(dtb, 2, 0x0000_ffff); // UART initialized
 
     diag_stage(dtb, 3, 0x00ff_ffff); // before mm::init
+    if config::BOOT_FB_COMPARE {
+        fb_compare_pre(dtb);
+    }
     match mm::init(fdt.as_ref(), dtb) {
         Ok(()) => {
+            if config::BOOT_FB_COMPARE {
+                fb_compare_post(dtb);
+                drivers::watchdog::qcom::init(fdt.as_ref());
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
             if config::BOOT_FB_ALPHA {
                 fb_alpha_test(fdt.as_ref());
                 drivers::watchdog::qcom::init(fdt.as_ref());
