@@ -46,6 +46,15 @@ pub const BOOT_FB_CONSOLE: bool = true;
 /// a dead FIFO can stall the boot. RX stays available. Set to `true` when a
 /// 1.8 V UART is attached. QEMU uses PL011 and is unaffected.
 pub const BOOT_GENI_TX: bool = false;
+/// UFS writes. Off by default: on a real phone the UFS LUN holds the user's
+/// Android partitions, and the block/EXT2 self-tests write to the selected
+/// device. Reads (INQUIRY, GPT, EXT2 read-only use) work either way. Enable
+/// only with a dedicated, disposable `rootfs` partition.
+pub const BOOT_UFS_WRITE: bool = false;
+/// Re-run the UFS PHY calibration tables before link startup. Set to `false`
+/// to reuse the PHY state the bootloader left behind (useful when the
+/// tables do not match the SoC).
+pub const BOOT_UFS_PHY_CAL: bool = true;
 /// DSI diagnostics/sequencing over the bootloader-initialized link.
 /// `BOOT_DSI_READ_POWER` sends one DCS 0x0A read; `BOOT_DSI_PANEL_SEQUENCE`
 /// re-sends the full parsed panel on-sequence (experimental: it can disturb a

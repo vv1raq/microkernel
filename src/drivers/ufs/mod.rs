@@ -56,7 +56,7 @@ impl Ufs {
         }
         pinctrl::gpio_out(156, true);
 
-        let phy_ok = ufs_phy::calibrate(false, false);
+        let phy_ok = crate::config::BOOT_UFS_PHY_CAL && ufs_phy::calibrate(false, false);
         let hci = utp::init(d.base, d.size);
 
         let ice = Mmio::map(0x0480_8000, 0x8000);
@@ -132,6 +132,9 @@ impl Ufs {
     /// For a partial block — read-modify-write, otherwise EXT2 would corrupt
     /// neighboring data in the same 4K block.
     pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        if !crate::config::BOOT_UFS_WRITE {
+            return Err("ufs: writes disabled (config::BOOT_UFS_WRITE)");
+        }
         let bs = self.hci.block_size.max(512) as usize;
         if bs > 4096 {
             return Err("ufs: unsupported block size");

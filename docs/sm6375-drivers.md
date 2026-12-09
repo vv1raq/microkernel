@@ -28,7 +28,7 @@ were read and the resources were registered; a full stack is marked separately.
 |---|---|---|
 | UART GENI | `drivers/uart/geni.rs` | TX/RX/IRQ |
 | Watchdog APPS | `drivers/watchdog/qcom.rs` | disable + feed |
-| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY, GCC branch clocks/GDSC/reset, UIC link startup, UTRL/UTRD, SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE, retries/recovery, ICE capability probe, EXT2 block backend |
+| UFS HCI/PHY/UTP/SCSI | `drivers/ufs` | QMP v4 Yupik PHY tables (provenance for SM6375 not verified), GCC branch clocks/GDSC/reset, spec-order bring-up (HCE reset, DME_LINKSTARTUP, UTRL/UTMRL, NOP OUT, Query fDeviceInit), SCSI INQUIRY/READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE with UNIT ATTENTION retry, cache maintenance around DMA, ICE capability probe, EXT2 block backend. **Read-only by default** (`config::BOOT_UFS_WRITE`); not yet run on hardware |
 | GPT/rootfs | `drivers/block`, `tools/mkrootfs.sh` | `root=PARTLABEL=rootfs` selection, safe EXT2 mount without formatting a foreign partition, `make rootfs` image build |
 | Display MDSS/DSI/panel | `qcom/display.rs`, `qcom/dsi.rs` | dispcc branches/GDSC/reset, panel AVDD, panel timing/info and on/off sequences, DSI v2.4 host + PHY v3.0 registration, MIPI packet builder, embedded command DMA over the SMMU-mapped buffer with FIFO fallback, DCS read; PHY/PLL re-init and SDE modeset remain |
 | USB DWC3 | `qcom/usb.rs` | probe + PHY; no gadget/host |
@@ -46,7 +46,17 @@ were read and the resources were registered; a full stack is marked separately.
 
 ## What is still needed for real hardware
 
-1. **Verify UFS on hardware**: the PHY/UIC follow the stock sequences, but the
+1. **Verify UFS on hardware** (the transport in `drivers/ufs/utp.rs` was
+   rewritten to follow `ufshcd.c`; Qualcomm-specific steps from `ufs-qcom.c`
+   are *not* implemented yet: `REG_UFS_SYS1CLK_1US`/timer config, QUniPro
+   select, lane symbol clocks after PHY init, HS gear change; check the
+   register offsets against the source before adding them). Writes stay off
+   until a disposable `rootfs` partition exists (`config::BOOT_UFS_WRITE`).
+   Also check the UFS PHY node `compatible` in the booted DTB: the table in
+   `veux-addresses.md` shows it empty, and the driver only binds
+   `qcom,ufs-phy-qmp-v4-yupik`, `qcom,ufs-phy-qmp-v4` and `qcom,ufs-phy`. Use
+   `config::BOOT_UFS_PHY_CAL = false` to try the bootloader's PHY state.
+   Original note: the PHY/UIC follow the stock sequences, but the
    real link startup/PHY PCS_READY must be checked; after that the EXT2 rootfs
    mounts as an ordinary block device. ICE is detected, but key programming/TZ
    integration is still required for encrypted partitions.
