@@ -288,11 +288,17 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         cx: 0,
         cy: 0,
     };
-    // The live ARGB8888 pipe blends the pixel alpha, so 0x00000000 is fully
-    // transparent and the old (clobbered) memory shows through as colored snow.
-    // 0xFF000000 is opaque black in that format and also plain black when alpha
-    // blending is disabled, so it is safe either way.
-    fb.bg = if bpp == 32 { 0xff00_0000 } else { 0 };
+    // The SDE path renders large dark areas as fine "snow" while saturated
+    // colours come out clean (verified with the band test: white, yellow, red
+    // and green bands were crisp, a dark blue full-screen fill was noisy).
+    // A black background therefore never looks black, and the logs are
+    // unreadable. Use the colours that the hardware shows correctly: a white
+    // background with blue text. Both are saturated, so they survive the same
+    // dither/link behaviour that turns dark pixels into noise.
+    if bpp == 32 {
+        fb.bg = 0xffff_ffff; // opaque white
+        fb.fg = 0xff00_00ff; // opaque blue
+    }
     // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;
