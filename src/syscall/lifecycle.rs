@@ -39,7 +39,17 @@ pub fn process_create(image_va: usize, image_len: usize) -> SysResult<isize> {
             proc::with_sys(child, |p| p.write_user_force(USER_CODE_BASE + off, &buf[..n]))?;
             off += n;
         }
-        let _ = proc::with(child, |p| p.sync_exec(USER_CODE_BASE, image_len));
+        // I/D cache maintenance uses virtual addresses, so the child's TTBR0
+        // must be active while sync_exec invalidates the instruction cache.
+        proc::with_sys(child, |p| {
+            p.activate();
+            p.sync_exec(USER_CODE_BASE, image_len);
+            Ok(())
+        })?;
+        proc::with_sys(parent, |p| {
+            p.activate();
+            Ok(())
+        })?;
         Ok(())
     })();
 
