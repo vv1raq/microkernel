@@ -86,6 +86,23 @@ fn free_asid(a: u16) {
     ASIDS.lock()[a / 64] &= !(1 << (a % 64));
 }
 
+/// How many owned pages `unmap` collects before it flushes the TLB and frees
+/// them (bounds the stack usage; one flush per batch).
+const FREE_BATCH: usize = 64;
+
+/// Invalidate every translation of `asid` on all CPUs and only then return
+/// the pages to the PMM. The order matters: a page that is already back in the
+/// free list can be handed to another process at once, so no CPU may still
+/// reach it through a stale TLB entry. Returns the number of pages freed.
+/// With an empty batch it is a plain ASID flush.
+fn flush_then_free(asid: u16, batch: &[usize]) -> usize {
+    mmu::tlb_flush_asid(asid);
+    for &pa in batch {
+        pmm::free_page(pa);
+    }
+    batch.len()
+}
+
 fn user_attr(prot: u32) -> u64 {
     let mut a = ATTR_IDX_NORMAL | SH_INNER | AF | NG | PXN;
     if prot & PROT_READ == 0 {
@@ -373,17 +390,28 @@ impl AddressSpace {
         }
         {
             let _g = self.lock.lock();
+            // Owned pages are freed only after the TLB flush (see
+            // `flush_then_free`), in batches so the stack stays small.
+            let mut batch = [0usize; FREE_BATCH];
+            let mut nb = 0;
             let mut a = va;
             while a < end {
                 if let Some(d) = mmu::unmap_page(self.l0, a) {
                     if d & SW_OWNED != 0 {
-                        pmm::free_page((d & ADDR_MASK) as usize);
-                        self.pages = self.pages.saturating_sub(1);
+                        batch[nb] = (d & ADDR_MASK) as usize;
+                        nb += 1;
+                        if nb == FREE_BATCH {
+                            let n = flush_then_free(self.asid, &batch[..nb]);
+                            self.pages = self.pages.saturating_sub(n);
+                            nb = 0;
+                        }
                     }
                 }
                 a += PAGE_SIZE;
             }
-            mmu::tlb_flush_asid(self.asid);
+            // Final flush also covers unmapped non-owned (phys/device) pages.
+            let n = flush_then_free(self.asid, &batch[..nb]);
+            self.pages = self.pages.saturating_sub(n);
         }
         self.remove_vmas(va, end);
         Ok(())
@@ -661,6 +689,14 @@ impl AddressSpace {
         if self.l0 == 0 {
             return;
         }
+        // Never free tables that are live in this CPU's TTBR0.
+        if self.active_ttbr0() & mmu::ADDR_MASK == self.l0 as u64 {
+            mmu::activate_ttbr0(mmu::kernel_ttbr0());
+        }
+        // Drop every cached translation (and walk-cache entry) of this ASID
+        // *before* any page or table goes back to the PMM; once freed, they
+        // can be reallocated to another process immediately.
+        mmu::tlb_flush_asid(self.asid);
         {
             let _g = self.lock.lock();
             let l1 = self.l1 as *const u64;
@@ -687,12 +723,11 @@ impl AddressSpace {
                 }
                 pmm::free_page(l2 as usize);
             }
-            mmu::tlb_flush_asid(self.asid);
         }
         pmm::free_page(self.l1);
         pmm::free_page(self.l0);
-        // TLB entries with this ASID could remain on any CPU; they must be
-        // discarded before the ASID is reused.
+        // Defensive: nothing may have re-filled the TLB for this ASID; make
+        // sure it is clean before the ASID is reused.
         mmu::tlb_flush_asid(self.asid);
         free_asid(self.asid);
         self.l0 = 0;
