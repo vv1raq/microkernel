@@ -316,6 +316,21 @@ pub fn in_ram(pa: usize) -> bool {
     false
 }
 
+/// Whether the complete non-empty byte range belongs to one contiguous RAM
+/// region. Unlike `in_ram`, this rejects ranges that cross a hole or RAM edge.
+pub fn in_ram_range(start: usize, size: usize) -> bool {
+    let Some(end) = start.checked_add(size) else {
+        return false;
+    };
+    if size == 0 {
+        return false;
+    }
+    let p = PMM.lock();
+    p.ram[..p.ram_n]
+        .iter()
+        .any(|r| start >= r.start && end <= r.end)
+}
+
 /// Range [first range .. bump cursor): everything handed out from the bump —
 /// needed to clean the page-table cache before enabling the MMU.
 pub fn bump_span() -> Range {

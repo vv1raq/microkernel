@@ -6,9 +6,10 @@
 //! so the log, panic and shell output are visible on screen.
 //!
 //! Buffer sources in priority order:
-//! 1. `simple-framebuffer` (if described by the DT);
+//! 1. a live Qualcomm splash pipe that matches the reserved splash region;
 //! 2. a reserved-memory node with `splash` in its name;
-//! 3. bootarg `fbcon=WxH-BPP@HEX[,STRIDE]` (override).
+//! 3. a supported `simple-framebuffer` node;
+//! 4. a bootarg `fbcon=WxH-BPP@HEX[,STRIDE]` override.
 //!
 //! Writes go to identity-mapped RAM (splash is not no-map); after each
 //! glyph/scroll the D-cache is cleaned, otherwise MDSS would read stale pixels.
@@ -29,8 +30,7 @@ struct Fb {
     height: u32,
     stride: u32,
     bpp: u32,
-    /// Foreground and background pixel values (background is opaque black when
-    /// the SDE pipe blends the alpha channel).
+    /// Foreground and background pixel values, including alpha where required.
     fg: u32,
     bg: u32,
     cols: u32,
@@ -57,8 +57,18 @@ const OFF: Fb = Fb {
 
 static FB: SpinLock<Fb> = SpinLock::new(OFF);
 
-fn align_up(v: u32, a: u32) -> u32 {
-    (v + a - 1) & !(a - 1)
+fn align_up(v: u32, a: u32) -> Option<u32> {
+    v.checked_add(a - 1).map(|v| v & !(a - 1))
+}
+
+fn simple_format(format: &str) -> Option<(u32, u32)> {
+    match format {
+        "r5g6b5" | "x1r5g5b5" | "a1r5g5b5" => Some((16, 0xffff)),
+        "r8g8b8" => Some((24, 0x00ff_ffff)),
+        "x8r8g8b8" | "a8r8g8b8" => Some((32, 0xff00_00ff)),
+        "x8b8g8r8" | "a8b8g8r8" => Some((32, 0xffff_0000)),
+        _ => None,
+    }
 }
 
 /// Drain the CPU write buffer. Normal NC memory needs no cache clean, but the
@@ -115,7 +125,17 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         return false; // fbcon=off
     }
 
-    let mut simple: Option<(usize, usize, u32, u32, u32, u32)> = None; // base,size,w,h,stride,fmt
+    #[derive(Clone, Copy)]
+    struct SimpleFb {
+        base: usize,
+        size: usize,
+        width: u32,
+        height: u32,
+        stride: u32,
+        bpp: u32,
+        fg: u32,
+    }
+    let mut simple: Option<SimpleFb> = None;
     let mut splash: Option<(usize, usize)> = None;
     let mut has_mdss = false;
     fdt.walk(|n| {
@@ -127,9 +147,18 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
                 let w = n.prop_u32("width").unwrap_or(0);
                 let h = n.prop_u32("height").unwrap_or(0);
                 let stride = n.prop_u32("stride").unwrap_or(0);
-                let fmt = n.prop_u32("format").unwrap_or(0);
                 if base != 0 && size != 0 {
-                    simple = Some((base as usize, size as usize, w, h, stride, fmt));
+                    if let Some((bpp, fg)) = n.prop_str("format").and_then(simple_format) {
+                        simple = Some(SimpleFb {
+                            base: base as usize,
+                            size: size as usize,
+                            width: w,
+                            height: h,
+                            stride,
+                            bpp,
+                            fg,
+                        });
+                    }
                 }
             }
         }
@@ -145,6 +174,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
 
     let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) =
         (0u32, 0u32, 32u32, 0usize, 0usize, None);
+    let mut fg_override = None;
     // Ground truth: the DT splash region is the buffer the bootloader really
     // scanned — the early stage squares at 0x8520_0000 prove it. The live SSPP
     // is trusted only when it agrees with that proven base and pitch; on this
@@ -172,24 +202,24 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         h = config::FB_DEFAULT_HEIGHT;
         bpp = config::FB_DEFAULT_BPP;
         stride_override = Some(proven_stride);
-    } else if let Some((b, s, sw, sh, ss, _fmt)) = simple {
-        base = b;
-        size = s;
-        w = sw;
-        h = sh;
-        bpp = if sw != 0 && sh != 0 && s >= sw as usize * sh as usize * 4 {
-            32
-        } else if sw != 0 && sh != 0 && s >= sw as usize * sh as usize * 2 {
-            16
+    } else if let Some(simple) = simple {
+        base = simple.base;
+        size = simple.size;
+        w = simple.width;
+        h = simple.height;
+        bpp = simple.bpp;
+        fg_override = Some(simple.fg);
+        stride_override = if simple.stride != 0 {
+            Some(simple.stride)
         } else {
-            config::FB_DEFAULT_BPP
+            None
         };
-        stride_override = if ss != 0 { Some(ss) } else { None };
     } else if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
         w = uw;
         h = uh;
         bpp = ubpp;
         base = uaddr;
+        fg_override = None;
         stride_override = ustride;
         size = usize::MAX / 2;
     }
@@ -236,20 +266,34 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     if h == 0 {
         h = config::FB_DEFAULT_HEIGHT;
     }
-    if bpp < 16 || bpp > 32 {
+    if w < FONT_W as u32 || h < FONT_H as u32 || !matches!(bpp, 16 | 24 | 32) {
         return false;
     }
 
-    let mut stride = stride_override.unwrap_or_else(|| w * bpp / 8);
-    if stride < w * bpp / 8 {
-        stride = w * bpp / 8;
+    let Some(row_bytes) = w.checked_mul(bpp / 8) else {
+        return false;
+    };
+    let mut stride = stride_override.unwrap_or(row_bytes);
+    if stride < row_bytes {
+        stride = row_bytes;
     }
-    let need = stride as usize * h as usize;
+    let Some(mut need) = (stride as usize).checked_mul(h as usize) else {
+        return false;
+    };
     if size != usize::MAX / 2 && need > size {
+        if stride_override.is_some() {
+            return false;
+        }
         // The bootloader may have used an aligned stride.
-        let aligned = align_up(w * bpp / 8, 128);
-        if aligned as usize * h as usize <= size {
+        let Some(aligned) = align_up(row_bytes, 128) else {
+            return false;
+        };
+        let Some(aligned_need) = (aligned as usize).checked_mul(h as usize) else {
+            return false;
+        };
+        if aligned_need <= size {
             stride = aligned;
+            need = aligned_need;
         } else {
             return false;
         }
@@ -277,28 +321,21 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         height: h,
         stride,
         bpp,
-        fg: match bpp {
-            32 => 0xffff_ffff,
+        fg: fg_override.unwrap_or(match bpp {
+            32 => 0xff00_00ff,
             24 => 0x00ff_ffff,
             _ => 0xffff,
-        },
-        bg: 0,
+        }),
+        bg: if bpp == 32 { 0xffff_ffff } else { 0 },
         cols: w / FONT_W as u32,
         rows: h / FONT_H as u32,
         cx: 0,
         cy: 0,
     };
     // The SDE path renders large dark areas as fine "snow" while saturated
-    // colours come out clean (verified with the band test: white, yellow, red
-    // and green bands were crisp, a dark blue full-screen fill was noisy).
-    // A black background therefore never looks black, and the logs are
-    // unreadable. Use the colours that the hardware shows correctly: a white
-    // background with blue text. Both are saturated, so they survive the same
-    // dither/link behaviour that turns dark pixels into noise.
-    if bpp == 32 {
-        fb.bg = 0xffff_ffff; // opaque white
-        fb.fg = 0xff00_00ff; // opaque blue
-    }
+    // colours come out clean. Use a white background with blue text for its
+    // 32-bit splash path; simple-framebuffer uses the foreground encoding for
+    // its declared channel order.
     // Clear the screen.
     clear_fb(&fb);
     fb.cy = 0;
