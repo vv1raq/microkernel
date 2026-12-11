@@ -435,7 +435,7 @@ impl AddressSpace {
     }
 
     /// Ensure the page is present (for loading data by the kernel).
-    fn ensure_page(&mut self, va: usize) -> Result<usize, AspaceError> {
+    pub fn ensure_page(&mut self, va: usize) -> Result<usize, AspaceError> {
         let v = self.find(va).ok_or(AspaceError::NotMapped)?;
         if let Some((pa, _)) = mmu::translate(self.l0, va) {
             return Ok(pa);

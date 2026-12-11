@@ -354,7 +354,10 @@ impl Process {
         if len == 0 {
             return Err(abi::EINVAL);
         }
-        if self.maps.iter().any(|m| matches!(m, Some(x) if x.va == va)) {
+        if let Some(mapping) = self.maps.iter().find_map(|m| m.as_ref().filter(|x| x.va == va)) {
+            if len != mapping.len {
+                return Err(abi::EINVAL);
+            }
             return self.unmap_shm(va);
         }
         let len = len
@@ -437,12 +440,16 @@ impl Process {
         self.asp.sync_exec(va, len)
     }
 
+    pub fn activate(&self) {
+        self.asp.activate();
+    }
+
     pub fn ttbr0(&self) -> u64 {
         self.asp.ttbr0()
     }
 
     /// Virtual address -> physical for a 4-byte word.
-    pub fn resolve_u32(&self, va: usize, write: bool) -> SysResult<usize> {
+    pub fn resolve_u32(&mut self, va: usize, write: bool) -> SysResult<usize> {
         if va & 3 != 0 {
             return Err(abi::EINVAL);
         }
@@ -454,15 +461,17 @@ impl Process {
         } else if prot & PROT_READ == 0 {
             return Err(abi::EACCES);
         }
-        self.asp.translate(va).map(|(pa, _)| pa).ok_or(abi::EFAULT)
+        let pa = self.asp.ensure_page(va).map_err(errno_from_asp)?;
+        let _ = self.asp.translate(va).ok_or(abi::EFAULT)?;
+        Ok(pa)
     }
 
-    pub fn read_u32(&self, va: usize) -> SysResult<u32> {
+    pub fn read_u32(&mut self, va: usize) -> SysResult<u32> {
         let pa = self.resolve_u32(va, false)?;
         Ok(unsafe { core::ptr::read_volatile(pa as *const u32) })
     }
 
-    pub fn write_u32(&self, va: usize, value: u32) -> SysResult<()> {
+    pub fn write_u32(&mut self, va: usize, value: u32) -> SysResult<()> {
         let pa = self.resolve_u32(va, true)?;
         unsafe { core::ptr::write_volatile(pa as *mut u32, value) };
         Ok(())
@@ -902,21 +911,25 @@ pub fn bind(tid: usize, pid: u16) -> SysResult<()> {
                 .ok_or(abi::ESRCH)?
                 .ttbr0());
         }
-        if t.procs.get(pid as usize).and_then(|s| s.as_ref()).is_none() {
-            return Err(abi::ESRCH);
+        let p = t
+            .procs
+            .get(pid as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or(abi::ESRCH)?;
+        if p.refs as usize >= config::MAX_THREADS_PER_PROC {
+            return Err(abi::EAGAIN);
         }
+        let ttbr0 = p.ttbr0();
+
         if old != NO_PROC {
             if let Some(op) = t.procs.get_mut(old as usize).and_then(|s| s.as_mut()) {
                 op.refs = op.refs.saturating_sub(1);
             }
         }
         let p = t.procs[pid as usize].as_mut().ok_or(abi::ESRCH)?;
-        if p.refs as usize >= config::MAX_THREADS_PER_PROC {
-            return Err(abi::EAGAIN);
-        }
         p.refs += 1;
         BIND[tid].store(pid, Ordering::Release);
-        Ok(p.ttbr0())
+        Ok(ttbr0)
     })?;
     sched::set_thread_ttbr0(tid, value);
     Ok(())
