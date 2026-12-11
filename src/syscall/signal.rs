@@ -61,30 +61,43 @@ impl SignalFrame {
     }
 }
 
-/// Deliver a signal. Returns `false` if it cannot be handled and the generic
-/// exception handler is needed. Does not return under `SIG_DFL`.
+/// Terminate the process the way `SIG_DFL` does (status `128 + sig`).
+fn kill_by_signal(pid: u16, sig: u32) -> ! {
+    let status = 128 + sig as i64;
+    let _ = proc::set_exit_status(pid, status);
+    crate::sched::exit_current(status)
+}
+
+/// Deliver a signal. Returns `false` only if the generic exception handler is
+/// needed (the fault did not come from a user process). Everything that is the
+/// user's own doing — no handler, a bad handler address, a bad stack — kills
+/// the process; it must never fall through to the kernel's fatal exception
+/// path, which halts the whole machine. Does not return in those cases.
 pub fn deliver(frame: &mut TrapFrame, sig: u32, code: i64) -> bool {
     let Some(pid) = proc::current() else {
         return false;
     };
     let handler = match proc::with(pid, |p| p.signal_handler(sig)) {
         Ok(h) => h,
-        Err(_) => return false,
+        // The process is already gone (e.g. a race with another thread exiting).
+        Err(_) => crate::sched::exit_current(128 + sig as i64),
     };
 
-    if handler == 0 || handler == abi::SIG_IGN as usize {
-        // A synchronous fault cannot be ignored: the instruction would retry and
-        // fault again. SIG_IGN for a page fault is equivalent to SIG_DFL.
-        let status = 128 + sig as i64;
-        let _ = proc::set_exit_status(pid, status);
-        crate::sched::exit_current(status);
+    // A synchronous fault cannot be ignored: the instruction would retry and
+    // fault again, so SIG_IGN is equivalent to SIG_DFL. A handler outside the
+    // user window can only fault again at EL0 — treat it as no handler.
+    let user = config::USER_VA_BASE..config::USER_VA_END;
+    if handler == 0 || handler == abi::SIG_IGN as usize || !user.contains(&handler) {
+        kill_by_signal(pid, sig);
     }
 
+    // `sp_el0` is user-controlled: 0, or just above the window start, would put
+    // the frame below USER_VA_BASE. (Above the window the write below fails.)
     let sp = (frame.sp_el0 as usize)
         .saturating_sub(core::mem::size_of::<SignalFrame>())
         & !0xf;
     if sp < config::USER_VA_BASE {
-        return false;
+        kill_by_signal(pid, sig);
     }
     let sf = SignalFrame::from_trap(frame);
     let restorer = match proc::with_sys(pid, |p| -> super::SysResult<usize> {
@@ -95,9 +108,7 @@ pub fn deliver(frame: &mut TrapFrame, sig: u32, code: i64) -> bool {
         Ok(v) => v,
         Err(e) => {
             crate::kprintln!("signal {}: cannot build frame for pid {} (errno {})", sig, pid, e);
-            let status = 128 + sig as i64;
-            let _ = proc::set_exit_status(pid, status);
-            crate::sched::exit_current(status);
+            kill_by_signal(pid, sig);
         }
     };
 
