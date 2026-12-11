@@ -54,6 +54,21 @@ struct Vma {
 
 const EMPTY_VMA: Vma = Vma { start: 0, end: 0, prot: 0, kind: Kind::Anon };
 
+/// Memory type of a physical mapping installed by [`AddressSpace::map_phys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysMemAttr {
+    /// Normal Write-Back: cacheable RAM (shared memory, pages the CPU owns).
+    Normal,
+    /// Normal Non-Cacheable: RAM that a non-coherent DMA master (MDSS) scans.
+    /// Every store reaches the point of coherency, and unaligned/vector stores
+    /// remain legal (unlike Device memory). Requirement: the kernel must not
+    /// keep a cacheable (`ATTR_IDX_NORMAL`) alias of the same pages — see
+    /// `demote_kernel_alias`.
+    NormalNc,
+    /// Device-nGnRnE: MMIO registers.
+    Device,
+}
+
 /// `ASIDS` is a bitmap of allocated ASIDs, one bit per ASID.
 const ASID_WORDS: usize = config::MAX_ASIDS / 64;
 const _: () = assert!(config::MAX_ASIDS % 64 == 0);
@@ -119,6 +134,82 @@ fn user_attr(prot: u32) -> u64 {
     }
     a
 }
+
+/// Descriptor attributes for a physical mapping. `Normal` keeps the regular
+/// user attributes; NC and Device override the memory type. `AttrIndx[2:0]`
+/// and `SH[1:0]` are cleared first, so the result never inherits the Normal-WB
+/// index or the inner-shareable domain from `user_attr`.
+fn phys_attr(prot: u32, mem: PhysMemAttr) -> u64 {
+    let a = user_attr(prot);
+    match mem {
+        PhysMemAttr::Normal => a,
+        PhysMemAttr::NormalNc => {
+            (a & !(0b111 << 2) & !(3 << 8)) | ATTR_IDX_NORMAL_NC | SH_OUTER | UXN
+        }
+        PhysMemAttr::Device => (a & !(0b111 << 2) & !(3 << 8)) | ATTR_IDX_DEVICE | SH_OUTER | UXN,
+    }
+}
+
+/// ARMv8 forbids the same physical page from being mapped with mismatched
+/// cacheability. The kernel identity map (and therefore the shared L1 slots
+/// copied into every address space) maps RAM `Normal WB`. Mapping it `Normal
+/// NC` only for EL0 would leave dirty WB lines that MDSS never sees, which is
+/// exactly the stripe/artifact failure. Before the NC descriptor becomes
+/// reachable, demote the kernel alias of every RAM page in the range to
+/// `Normal NC` as well, so no cacheable `ATTR_IDX_NORMAL` alias remains.
+///
+/// MMIO and no-map carveouts outside `pmm::in_ram` have no WB alias to fix
+/// and are left untouched. Error handling: an inability to demote is reported
+/// to the caller instead of silently installing an incoherent mapping.
+fn demote_kernel_alias(pa: usize, len: usize) -> Result<(), AspaceError> {
+    let end = pa.checked_add(len).ok_or(AspaceError::BadRange)?;
+    if !pmm::in_ram(pa) {
+        return Ok(());
+    }
+    if pmm::in_ram_range(pa, len) {
+        mmu::remap_normal_nc(pa, len).map_err(AspaceError::from)?;
+        debug_assert_kernel_nc(pa, end);
+        return Ok(());
+    }
+    // The range crosses a RAM hole or region boundary (`remap_normal_nc`
+    // rejects it): demote only the pages that really are RAM, one at a time.
+    let mut a = pa;
+    while a < end {
+        if pmm::in_ram(a) {
+            mmu::remap_normal_nc(a, PAGE_SIZE).map_err(AspaceError::from)?;
+        }
+        a += PAGE_SIZE;
+    }
+    debug_assert_kernel_nc(pa, end);
+    Ok(())
+}
+
+/// Verify the post-condition of [`demote_kernel_alias`]: every page that is
+/// mapped in the kernel identity map uses the NC attribute index. Debug-only
+/// because the walk touches the shared kernel tables.
+#[cfg(debug_assertions)]
+fn debug_assert_kernel_nc(start: usize, end: usize) {
+    let l0 = mmu::kernel_l0();
+    let mut a = start;
+    while a < end {
+        // Only RAM pages are demoted; MMIO holes may legitimately be Device.
+        if pmm::in_ram(a) {
+            if let Some((_, d)) = mmu::translate(l0, a) {
+                debug_assert_eq!(
+                    d & (0b111 << 2),
+                    ATTR_IDX_NORMAL_NC,
+                    "kernel alias {:#x} is still cacheable (mismatched attributes)",
+                    a
+                );
+                debug_assert_eq!(d & (3 << 8), SH_OUTER, "kernel alias {:#x} not outer-shareable", a);
+            }
+        }
+        a += PAGE_SIZE;
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_assert_kernel_nc(_start: usize, _end: usize) {}
 
 /// `len` must be a non-zero multiple of `PAGE_SIZE`, and `va` page-aligned:
 /// the whole address-space API is page-granular.
@@ -303,8 +394,22 @@ impl AddressSpace {
         self.add_vma(va, end, prot, Kind::Anon)
     }
 
-    /// Physical memory (shm, MMIO): mapped immediately and not freed on unmap.
-    pub fn map_phys(&mut self, va: usize, pa: usize, len: usize, prot: u32, device: bool) -> Result<(), AspaceError> {
+    /// Physical memory (shm, MMIO, framebuffer): mapped immediately and not
+    /// freed on unmap.
+    ///
+    /// For [`PhysMemAttr::NormalNc`] the kernel's cacheable identity alias of
+    /// the same RAM pages is demoted to NC before the EL0 descriptor is
+    /// written; see `demote_kernel_alias`. The demotion is *not* rolled back
+    /// when a later page fails to map: leaving the kernel alias NC is
+    /// coherent and only costs performance.
+    pub fn map_phys(
+        &mut self,
+        va: usize,
+        pa: usize,
+        len: usize,
+        prot: u32,
+        mem: PhysMemAttr,
+    ) -> Result<(), AspaceError> {
         check_prot(prot)?;
         let end = check_range(va, len)?;
         if pa & (PAGE_SIZE - 1) != 0 {
@@ -315,10 +420,10 @@ impl AddressSpace {
         // an extra slot. Overlaps and capacity are checked in advance — before
         // occupying physical pages and tables.
         self.check_can_add(va, end)?;
-        let mut attr = user_attr(prot);
-        if device {
-            attr = (attr & !(0b111 << 2) & !(3 << 8)) | ATTR_IDX_DEVICE | SH_OUTER | UXN;
+        if mem == PhysMemAttr::NormalNc {
+            demote_kernel_alias(pa, len)?;
         }
+        let attr = phys_attr(prot, mem);
         let _g = self.lock.lock();
         let mut done = 0;
         let mut res = Ok(());

@@ -28,10 +28,28 @@ fn image() -> &'static [u8] {
     }
 }
 
+/// Stage 3 EL0 framebuffer demo, built by `build.rs` and linked at
+/// `USER_CODE_BASE`. It contains no writable data: state lives on its stack or
+/// in an anonymous `mmap`.
+static FB_DEMO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fb_demo.bin"));
+
+// The EL0 linker script hard-codes the loader's code address; catch drift here
+// instead of producing a demo that jumps to the wrong place.
+const _: () = assert!(config::USER_CODE_BASE == 0x10_0001_0000);
+
 /// Create and start an EL0 process. `mode` is placed in x0 on entry.
 pub fn spawn(mode: u64) -> Result<(u16, sched::Tid), isize> {
+    spawn_image(image(), mode)
+}
+
+/// Launch the embedded EL0 framebuffer driver/demo on a fresh process.
+pub fn spawn_fb_demo() -> Result<(u16, sched::Tid), isize> {
+    spawn_image(FB_DEMO_IMAGE, 0)
+}
+
+fn spawn_image(code: &[u8], mode: u64) -> Result<(u16, sched::Tid), isize> {
     let pid = proc::create()?;
-    match spawn_in(pid, mode) {
+    match spawn_in(pid, code, mode) {
         Ok(tid) => Ok((pid, tid)),
         Err(e) => {
             let _ = proc::destroy(pid);
@@ -40,8 +58,7 @@ pub fn spawn(mode: u64) -> Result<(u16, sched::Tid), isize> {
     }
 }
 
-fn spawn_in(pid: u16, mode: u64) -> Result<sched::Tid, isize> {
-    let code = image();
+fn spawn_in(pid: u16, code: &[u8], mode: u64) -> Result<sched::Tid, isize> {
     if code.is_empty() {
         return Err(abi::EINVAL);
     }

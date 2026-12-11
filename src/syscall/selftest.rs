@@ -92,6 +92,38 @@ pub fn run() -> bool {
         "bind current thread to process"
     );
 
+    // ---- framebuffer ABI ----
+    check!(
+        ok,
+        invoke(
+            abi::SYS_FB_INFO,
+            [u32::MAX as u64, 0, 0, 0, 0, 0]
+        ) == -abi::EBADF,
+        "svc: fb_info rejects an invalid handle"
+    );
+    check!(
+        ok,
+        invoke(
+            abi::SYS_FB_MAP,
+            [
+                u32::MAX as u64,
+                0,
+                (PROT_READ | PROT_WRITE) as u64,
+                0,
+                0,
+                0,
+            ]
+        ) == -abi::EBADF,
+        "svc: fb_map rejects an invalid handle"
+    );
+    if crate::fb::info().is_none() {
+        check!(
+            ok,
+            invoke(abi::SYS_FB_CREATE, [0, 0, 0, 0, 0, 0]) == -abi::ENODEV,
+            "svc: fb_create without a DTB framebuffer returns ENODEV"
+        );
+    }
+
     // ---- shm via SVC ----
     check!(
         ok,

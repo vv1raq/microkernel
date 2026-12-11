@@ -130,6 +130,16 @@ impl Process {
         ops::create_device(&mut self.cs, base, size, irq, rights).map_err(errno_from_cap)
     }
 
+    /// Create a capability for the registered boot framebuffer (not MMIO).
+    pub fn create_framebuffer(&mut self, base: usize, size: usize, rights: Rights) -> SysResult<Handle> {
+        ops::create_framebuffer(&mut self.cs, base, size, rights).map_err(errno_from_cap)
+    }
+
+    /// Geometry of the registered framebuffer through an fb capability.
+    pub fn fb_info(&self, h: Handle) -> SysResult<crate::fb::FramebufferInfo> {
+        ops::fb_info(&self.cs, h, Rights::READ).map_err(errno_from_cap)
+    }
+
     /// Device INTID (requires MANAGE).
     pub fn device_irq(&self, h: Handle) -> SysResult<u32> {
         ops::device_info(&self.cs, h, Rights::MANAGE)
@@ -247,10 +257,29 @@ impl Process {
 
     /// Map the device's MMIO region. `hint == 0` — automatic VA.
     pub fn map_device(&mut self, h: Handle, hint: usize, prot: u32) -> SysResult<usize> {
+        self.map_cap_region(h, hint, prot, false)
+    }
+
+    /// Map the registered framebuffer as Normal NC. `hint == 0` — automatic VA.
+    pub fn map_fb(&mut self, h: Handle, hint: usize, prot: u32) -> SysResult<usize> {
+        self.map_cap_region(h, hint, prot, true)
+    }
+
+    /// Shared mapper for device and framebuffer capabilities. The length comes
+    /// from the object/registry, never from EL0.
+    fn map_cap_region(&mut self, h: Handle, hint: usize, prot: u32, fb: bool) -> SysResult<usize> {
         if self.free_map_slot().is_none() {
             return Err(abi::ENOMEM);
         }
-        let (_, len, _) = ops::device_info(&self.cs, h, Rights::NONE).map_err(errno_from_cap)?;
+        let len = if fb {
+            ops::fb_info(&self.cs, h, Rights::NONE)
+                .map_err(errno_from_cap)?
+                .map_len()
+        } else {
+            ops::device_info(&self.cs, h, Rights::NONE)
+                .map_err(errno_from_cap)?
+                .1
+        };
         if len == 0 {
             return Err(abi::EINVAL);
         }
@@ -270,7 +299,12 @@ impl Process {
             {
                 return Err(abi::ENOMEM);
             }
-            match ops::device_map(&self.cs, h, &mut self.asp, va, prot) {
+            let res = if fb {
+                ops::fb_map(&self.cs, h, &mut self.asp, va, prot)
+            } else {
+                ops::device_map(&self.cs, h, &mut self.asp, va, prot)
+            };
+            match res {
                 Ok(mapping) => {
                     let Some(slot) = self.free_map_slot() else {
                         let _ = ops::shm_unmap(&mut self.asp, mapping);

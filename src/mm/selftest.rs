@@ -20,6 +20,9 @@ pub fn run() -> bool {
     kprintln!("mm selftest:");
     let (_, free0) = pmm::stats();
 
+    // --- framebuffer parsing rules / exact-region predicate ---
+    ok &= crate::fb::selftest();
+
     // --- PMM ---
     let a = pmm::alloc_page().unwrap_or(0);
     check!(ok, a != 0 && a % PAGE_SIZE == 0, "alloc_page aligned");
@@ -196,8 +199,78 @@ pub fn run() -> bool {
         drop(s);
     }
 
+    // --- map_phys: Normal Non-Cacheable (framebuffer path) ---
+    // `remap_normal_nc` may split the kernel's 2 MiB block for this page into
+    // 4 KiB pages and keeps that L3 table forever. Measure that one-time cost
+    // so the final leak check stays exact for everything else.
+    let (_, free_pre_nc) = pmm::stats();
+    if let Ok(mut nc) = AddressSpace::new() {
+        let nc_va = config::USER_VA_BASE + 0x60_0000;
+        let pa = pmm::alloc_page().unwrap_or(0);
+        check!(ok, pa != 0, "NormalNc: backing page allocated");
+        if pa != 0 {
+            check!(
+                ok,
+                nc.map_phys(nc_va, pa, PAGE_SIZE, PROT_READ | PROT_WRITE, PhysMemAttr::NormalNc).is_ok(),
+                "map_phys NormalNc"
+            );
+            let d = nc.translate(nc_va).map(|x| x.1).unwrap_or(0);
+            check!(
+                ok,
+                d != 0 && d & (0b111 << 2) == mmu::ATTR_IDX_NORMAL_NC,
+                "NormalNc descriptor uses ATTR_IDX_NORMAL_NC"
+            );
+            check!(ok, d & (3 << 8) == mmu::SH_OUTER, "NormalNc descriptor is outer-shareable");
+            check!(ok, d & mmu::UXN != 0, "NormalNc descriptor is non-executable");
+            check!(ok, d & mmu::SW_OWNED == 0, "NormalNc descriptor is not SW_OWNED");
+            // ARMv8 mismatched-attribute rule: the kernel identity alias of the
+            // same RAM page must have been demoted to NC as well.
+            let kd = mmu::translate(mmu::kernel_l0(), pa).map(|x| x.1).unwrap_or(0);
+            check!(
+                ok,
+                kd != 0 && kd & (0b111 << 2) == mmu::ATTR_IDX_NORMAL_NC,
+                "NormalNc: kernel identity alias demoted to NC"
+            );
+            check!(
+                ok,
+                nc.unmap(nc_va, PAGE_SIZE).is_ok() && nc.translate(nc_va).is_none(),
+                "NormalNc unmap"
+            );
+            // map_phys never owns physical pages: unmap must leave the page
+            // allocated (refcount 1), unlike an anonymous VMA page.
+            check!(
+                ok,
+                pmm::refcount(pa) == Some(1),
+                "NormalNc unmap does not free the physical page"
+            );
+            // Return the kernel alias to WB before the page goes back to the
+            // general pool, otherwise ordinary WB mappings of it would later
+            // conflict with the leftover NC alias.
+            let restored = mmu::set_attr(mmu::kernel_l0(), pa, mmu::ATTR_KERNEL_RW).is_some();
+            if restored {
+                mmu::tlb_flush_all();
+            }
+            check!(ok, restored, "NormalNc: kernel identity alias restored to WB");
+            check!(ok, pmm::free_page(pa), "NormalNc backing page freed manually");
+        }
+        drop(nc);
+    }
+    let (_, free_post_nc) = pmm::stats();
+    let nc_kernel_tables = free_pre_nc.saturating_sub(free_post_nc);
+    check!(
+        ok,
+        nc_kernel_tables <= 1,
+        "NormalNc: at most one one-time kernel table may remain"
+    );
+
     let (_, free_end) = pmm::stats();
-    check!(ok, free0 == free_end, "aspace destroy frees all pages (no leak)");
+    // Kernel tables split for the NC alias above are a legitimate one-time
+    // allocation; every other page must have returned to the PMM.
+    check!(
+        ok,
+        free_end + nc_kernel_tables == free0,
+        "aspace destroy frees all pages (no leak)"
+    );
 
     let (total, free) = pmm::stats();
     kprintln!("  PMM: {} / {} pages free ({} MiB free)", free, total, free * PAGE_SIZE >> 20);

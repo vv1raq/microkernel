@@ -92,6 +92,55 @@ A `PROT_NONE` guard page is created below every user stack.
 An IRQ is delivered to the thread that called `irq_register`; the kernel masks
 the interrupt until `irq_wait`.
 
+## Framebuffer
+
+| # | Call | Arguments | Result |
+|---|---|---|---|
+| 138 | `fb_create` | — | handle |
+| 139 | `fb_info` | `handle, info_va` | 0 |
+| 140 | `fb_map` | `handle, hint_va, prot` | `va` |
+
+`fb_create` returns a capability for the `simple-framebuffer` region registered
+from the device tree, or `-ENODEV` when no framebuffer was described (for
+example a headless QEMU boot). `fb_info` writes this 40-byte structure:
+
+```c
+struct FbInfo {        // little-endian, C layout
+    u64 pa;            // physical base, page-aligned
+    u64 size;          // mapped length, page-aligned, >= stride * height
+    u32 width;         // visible pixels per row
+    u32 height;        // visible rows
+    u32 stride;        // bytes per row, may exceed width * bpp / 8
+    u32 format;        // FB_FMT_*, see below
+    u32 bpp;           // bits per pixel (16, 24 or 32)
+    u32 flags;         // 0
+};
+```
+
+`fb_map` maps exactly `FbInfo.size` bytes at the registered physical address as
+`Normal Non-Cacheable` and rejects `PROT_EXEC`. Only the whole registered
+region is accepted: a capability cannot be used to map a sub-range.
+The region is released when the process exits; there is no `fb_close`.
+
+| `format` | Name | Bits | Memory order per pixel |
+|---|---|---|---|
+| 1 | `a8r8g8b8` | 32 | B, G, R, A |
+| 2 | `x8r8g8b8` | 32 | B, G, R, X |
+| 3 | `a8b8g8r8` | 32 | R, G, B, A |
+| 4 | `x8b8g8r8` | 32 | R, G, B, X |
+| 5 | `r5g6b5` | 16 | little-endian 5-6-5 |
+| 6 | `x1r5g5b5` | 16 | little-endian 5-5-5 |
+| 7 | `a1r5g5b5` | 16 | little-endian 5-5-5 + alpha |
+| 8 | `r8g8b8` | 24 | B, G, R |
+
+A safe driver never draws into the uncached `fb_map` buffer. It composes into a
+cached (`Normal Write-Back`) shadow buffer of `stride * height` bytes obtained
+with anonymous `mmap`, then copies one visible row at a time using
+`FbInfo.stride` (never `width * bpp / 8`) and ends with `dsb sy` so the stores
+are visible to the display DMA before the next scanout. `ulib/fb_demo.rs` is a
+self-contained EL0 implementation of this pattern that handles all eight
+formats.
+
 ## Files and VFS
 
 | # | Call | Arguments | Result |
@@ -138,5 +187,5 @@ the first signal). For synchronous faults SIG_IGN is equivalent to SIG_DFL.
 
 `EPERM=1`, `ENOENT=2`, `ESRCH=3`, `EIO=5`, `EBADF=9`, `ECHILD=10`,
 `EAGAIN=11`, `ENOMEM=12`, `EACCES=13`, `EFAULT=14`, `EBUSY=16`,
-`EEXIST=17`, `EINVAL=22`, `EMFILE=24`, `ENOSPC=28`, `ENAMETOOLONG=36`,
-`ENOSYS=38`, `ETIMEDOUT=110`.
+`EEXIST=17`, `ENODEV=19`, `EINVAL=22`, `EMFILE=24`, `ENOSPC=28`,
+`ENAMETOOLONG=36`, `ENOSYS=38`, `ETIMEDOUT=110`.

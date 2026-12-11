@@ -45,6 +45,10 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
   IRQ. Framebuffer console mirrors output to the panel/splash buffer, so logs
   and panic do not depend on UART (bring-up notes in
   [`docs/sm6375.md`](docs/sm6375.md))
+- EL0 framebuffer capability (`fb_create`/`fb_info`/`fb_map`) mapping the DTB
+  `simple-framebuffer` as Normal Non-Cacheable; the user-space driver in
+  `ulib/fb_demo.rs` composes into a cached shadow buffer and presents with
+  stride-aware row copies for all eight pixel formats
 - Qualcomm APPS watchdog driver (disables or feeds `qcom,msm-watchdog`)
 - SM6375 platform bring-up: clock/reset/regulator/pinctrl/IPCC, SPMI/PMIC,
   GENI I2C/SPI, UFS HCI/PHY, MDSS/DSI, DWC3 USB, TSENS, EPSS, MPM/PDC,
@@ -65,11 +69,12 @@ The goal is to explore low-level concepts: bare-metal Rust, linker configuration
 .
 ├── .cargo/              # Cargo configuration for the bare-metal target
 ├── src/                 # Kernel source code
+├── ulib/                # Self-contained `#![no_std]` EL0 programs (fb demo)
 ├── docs/                # ABI, architecture, testing and SM6375/veux notes
-├── tools/               # Host-side helpers (AOSP mkbootimg, FDT dumper)
+├── tools/               # Host-side helpers (AOSP mkbootimg, FDT dumper, fb test)
 ├── Cargo.toml           # Kernel manifest with release profile
 ├── Makefile             # Build, run, run-el2, clean targets
-├── build.rs             # Build script wiring linker.ld and optional LOAD_BASE
+├── build.rs             # Kernel linker args and the EL0 framebuffer blob
 ├── linker.ld            # AArch64 linker script with kernel memory sections
 └── rust-toolchain.toml  # Pinned Rust toolchain
 ```

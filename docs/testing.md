@@ -59,6 +59,31 @@ qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -smp 8 \
 automatically uses `splash_region` from the DTB. If the image is offset,
 set the stride in bootargs: `fbcon=1080x2400-32@0x85200000,4352`.
 
+## EL0 framebuffer driver
+
+`ulib/fb_demo.rs` is a self-contained `#![no_std]` EL0 driver and demo, built
+by `build.rs` and launched from the EL0 self-test. Without a framebuffer it
+takes the `-ENODEV` path and exits 0 (so a headless boot is not an error); with
+one it draws into a cached shadow buffer and presents through `fb_map`.
+
+The full path is validated on QEMU with a synthetic DTB that adds a
+`simple-framebuffer` (320×200, deliberately padded stride) over a reserved RAM
+carveout:
+
+```bash
+tools/fb_test/run_fb_qemu.sh all        # all eight formats
+tools/fb_test/run_fb_qemu.sh r5g6b5     # one format
+```
+
+For each format it boots the kernel, dumps the carveout through the QEMU
+monitor, and checks channel order (corner squares), geometry, the last visible
+rows (stride handling), the zero padding between rows and the moving indicator.
+Expected final line: `ALL FRAMEBUFFER FORMATS PASSED`. Requires
+`qemu-system-aarch64`, `dtc`, `llvm-objcopy` and `python3`.
+
+`tools/fb_test/run_headless.sh` boots the same kernel without a framebuffer and
+verifies that the demo takes the `-ENODEV` path and the EL0 self-test passes.
+
 ## Rootfs image for the device
 
 ```bash

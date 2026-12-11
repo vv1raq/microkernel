@@ -61,21 +61,12 @@ fn align_up(v: u32, a: u32) -> Option<u32> {
     v.checked_add(a - 1).map(|v| v & !(a - 1))
 }
 
-fn simple_format(format: &str) -> Option<(u32, u32)> {
-    match format {
-        "r5g6b5" | "x1r5g5b5" | "a1r5g5b5" => Some((16, 0xffff)),
-        "r8g8b8" => Some((24, 0x00ff_ffff)),
-        "x8r8g8b8" | "a8r8g8b8" => Some((32, 0xff00_00ff)),
-        "x8b8g8r8" | "a8b8g8r8" => Some((32, 0xffff_0000)),
-        _ => None,
-    }
-}
-
 /// Drain the CPU write buffer. Normal NC memory needs no cache clean, but the
-/// buffered stores must reach the bus before MDSS fetches the next frame.
+/// buffered stores must reach the point of coherency before MDSS fetches the
+/// next frame. `dsb sy` covers both store and system visibility.
 #[inline(always)]
 fn flush_wc() {
-    unsafe { core::arch::asm!("dsb st", options(nostack)) };
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
 /// Parse `fbcon=WxH-BPP@HEX[,STRIDE]` / `fbcon=off`.
@@ -125,6 +116,14 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         return false; // fbcon=off
     }
 
+    // Make the registered boot framebuffer Normal NC during screen init even
+    // when the live splash pipe wins the selection below: a leftover cacheable
+    // alias of these pages would violate the ARMv8 mismatched-attribute rule
+    // once EL0 maps them NC. The later path redoes this for the chosen buffer.
+    if let Some(f) = crate::fb::info() {
+        let _ = mmu::remap_normal_nc(f.pa, f.size);
+    }
+
     #[derive(Clone, Copy)]
     struct SimpleFb {
         base: usize,
@@ -135,32 +134,23 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         bpp: u32,
         fg: u32,
     }
-    let mut simple: Option<SimpleFb> = None;
+    // The framebuffer registrar already validated and normalized the
+    // `simple-framebuffer` node. Use exactly that region here so fbcon and the
+    // EL0 capability cannot disagree about what may be mapped Normal NC.
+    let simple = crate::fb::info().map(|f| SimpleFb {
+        base: f.pa,
+        size: f.size,
+        width: f.width,
+        height: f.height,
+        stride: f.stride,
+        bpp: f.format.bpp().unwrap_or(0),
+        fg: f.format.default_fg(),
+    });
     let mut splash: Option<(usize, usize)> = None;
     let mut has_mdss = false;
     fdt.walk(|n| {
         if n.has_compatible("qcom,sde-kms") || n.has_compatible("qcom,mdss_mdp") {
             has_mdss = true;
-        }
-        if n.has_compatible("simple-framebuffer") {
-            if let Some((base, size)) = n.reg(0) {
-                let w = n.prop_u32("width").unwrap_or(0);
-                let h = n.prop_u32("height").unwrap_or(0);
-                let stride = n.prop_u32("stride").unwrap_or(0);
-                if base != 0 && size != 0 {
-                    if let Some((bpp, fg)) = n.prop_str("format").and_then(simple_format) {
-                        simple = Some(SimpleFb {
-                            base: base as usize,
-                            size: size as usize,
-                            width: w,
-                            height: h,
-                            stride,
-                            bpp,
-                            fg,
-                        });
-                    }
-                }
-            }
         }
         if n.parent == "reserved-memory" && n.name.contains("splash") {
             if let Some((base, size)) = n.reg(0) {
@@ -175,6 +165,10 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     let (mut w, mut h, mut bpp, mut base, mut size, mut stride_override) =
         (0u32, 0u32, 32u32, 0usize, 0usize, None);
     let mut fg_override = None;
+    // Non-zero when the chosen buffer is exactly the registered framebuffer:
+    // the whole `reg` range is then remapped Normal NC, not just the visible
+    // rows (the bootloader may still scan padding at the bottom).
+    let mut remap_region = 0usize;
     // Ground truth: the DT splash region is the buffer the bootloader really
     // scanned — the early stage squares at 0x8520_0000 prove it. The live SSPP
     // is trusted only when it agrees with that proven base and pitch; on this
@@ -214,6 +208,7 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
         } else {
             None
         };
+        remap_region = simple.size;
     } else if let Some((uw, uh, ubpp, uaddr, ustride, _)) = user {
         w = uw;
         h = uh;
@@ -232,6 +227,8 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
             bpp = ubpp;
             base = uaddr;
             stride_override = ustride;
+            // A bootarg override no longer describes the registered region.
+            remap_region = 0;
             if size == 0 {
                 size = usize::MAX / 2;
             }
@@ -303,8 +300,15 @@ pub fn init(fdt: Option<&Fdt>) -> bool {
     // only works if every dirty line is cleaned, and a Device-nGnRnE mapping
     // rejects the unaligned/vector stores that memcpy/byte fills emit (the
     // panel then shows garbage). Map the whole framebuffer Normal NC so stores
-    // reach DRAM in order and unaligned access stays legal.
-    if mmu::remap_normal_nc(base, need.max(0x1000)).is_err() {
+    // reach DRAM in order and unaligned access stays legal. For the registered
+    // `simple-framebuffer` use its full `reg` range, which also cleans and
+    // invalidates any dirty cache lines the bootloader left behind.
+    let remap_len = if remap_region != 0 {
+        remap_region
+    } else {
+        need.max(0x1000)
+    };
+    if mmu::remap_normal_nc(base, remap_len).is_err() {
         return false;
     }
     // Keep explicit D-cache cleaning as well. On hardware the NC remap alone

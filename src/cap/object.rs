@@ -218,10 +218,13 @@ pub struct DeviceState {
     pub size: usize,
     /// INTID (0 — no interrupt).
     pub irq: u32,
+    /// True for the boot `simple-framebuffer` region. Such a capability is
+    /// mapped Normal NC by `fb_map`, never as Device memory by `device_map`.
+    pub is_fb: bool,
 }
 
 impl DeviceState {
-    const NEW: DeviceState = DeviceState { used: false, base: 0, size: 0, irq: 0 };
+    const NEW: DeviceState = DeviceState { used: false, base: 0, size: 0, irq: 0, is_fb: false };
 }
 
 /// Shm: a contiguous physical region. `pins` — the number of active mappings.
@@ -384,7 +387,7 @@ impl ObjTable {
             }
             ObjType::Device => {
                 let i = self.devices.iter().position(|d| !d.used).ok_or(CapError::NoObjects)?;
-                self.devices[i] = DeviceState { used: true, base: a, size: b, irq: 0 };
+                self.devices[i] = DeviceState { used: true, base: a, size: b, irq: 0, is_fb: false };
                 i
             }
             _ => a,

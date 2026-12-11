@@ -21,6 +21,7 @@ pub mod abi;
 pub mod cap;
 pub mod device;
 pub mod fault;
+pub mod fb;
 pub mod futex;
 pub mod input;
 pub mod lifecycle;
@@ -170,6 +171,9 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> isize {
         abi::SYS_IRQ_REGISTER => device::irq_register(a[0] as u32),
         abi::SYS_IRQ_WAIT => device::irq_wait(a[0] as u32),
         abi::SYS_IRQ_UNREGISTER => device::irq_unregister(a[0] as u32),
+        abi::SYS_FB_CREATE => fb::fb_create(),
+        abi::SYS_FB_INFO => fb::fb_info(a[0] as u32, a[1]),
+        abi::SYS_FB_MAP => fb::fb_map(a[0] as u32, a[1], a[2]),
         abi::SYS_WRITE => write(a[0] as usize, a[1] as usize, a[2] as usize),
         abi::SYS_ENDPOINT_CREATE => cap::endpoint_create(Rights::ALL).map(|h| h.0 as isize),
         abi::SYS_ENDPOINT_CLOSE => cap::endpoint_close(a[0] as u32).map(|_| 0),

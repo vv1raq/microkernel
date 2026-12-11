@@ -1,6 +1,6 @@
 //! EL0 self-test: launch the user image, demand paging, mmap, shm,
 //! futex, exit, and process destruction on page fault.
-use super::spawn;
+use super::{spawn, spawn_fb_demo};
 use crate::cap::object;
 use crate::kprintln;
 use crate::mm::pmm;
@@ -74,6 +74,30 @@ pub fn run() -> bool {
         }
         Err(e) => {
             kprintln!("  [FAIL] spawn signalled EL0 process (errno {})", e);
+            ok = false;
+        }
+    }
+
+    // ---- EL0 framebuffer driver: cached shadow buffer + stride-aware blit ----
+    match spawn_fb_demo() {
+        Ok((pid, tid)) => {
+            // On QEMU there is no `simple-framebuffer`, so the demo takes the
+            // -ENODEV path and exits 0. On a real panel it paints 48 frames.
+            let code = sched::join(tid, 2000);
+            check!(
+                ok,
+                code == Some(0),
+                "EL0 framebuffer demo exited with code 0"
+            );
+            check!(
+                ok,
+                proc::with(pid, |_| ()).is_err(),
+                "fb demo process destroyed after exit"
+            );
+            sched::reap(tid);
+        }
+        Err(e) => {
+            kprintln!("  [FAIL] spawn EL0 framebuffer demo (errno {})", e);
             ok = false;
         }
     }

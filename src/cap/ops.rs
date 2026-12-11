@@ -7,7 +7,7 @@ use super::cspace::{CSpace, Handle};
 use super::object::{self, Message, ObjRef, ObjType};
 use super::{CapError, Rights};
 use crate::config::{self, IPC_MSG_WORDS, PAGE_SIZE};
-use crate::mm::aspace::{AddressSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::mm::aspace::{AddressSpace, PhysMemAttr, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::mm::pmm;
 use crate::sched;
 
@@ -325,6 +325,25 @@ pub fn create_device(cs: &mut CSpace, base: usize, size: usize, irq: u32, rights
     Ok(h)
 }
 
+/// Capability for the registered boot framebuffer. This is the only way to
+/// obtain a mapping capability for RAM: `create_device` keeps rejecting RAM,
+/// and the exact `[pa, pa + size)` range is checked against the registry here.
+pub fn create_framebuffer(cs: &mut CSpace, base: usize, size: usize, rights: Rights) -> Result<Handle, CapError> {
+    let info = crate::fb::info().ok_or(CapError::BadArgs)?;
+    if !info.is_valid() || !info.contains_exact(base, size) {
+        return Err(CapError::BadArgs);
+    }
+    let o = object::create(ObjType::Device, base, size)?;
+    let h = cs.insert_new(o, rights, 0)?;
+    object::with(|t| -> Result<(), CapError> {
+        let d = t.device_mut(o)?;
+        d.irq = 0;
+        d.is_fb = true;
+        Ok(())
+    })?;
+    Ok(h)
+}
+
 /// (physical base address, size, INTID) of the device.
 pub fn device_info(cs: &CSpace, h: Handle, need: Rights) -> Result<(usize, usize, u32), CapError> {
     let cap = cs.lookup(h, ObjType::Device, need)?;
@@ -345,12 +364,79 @@ pub fn device_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, pro
     }
     let cap = cs.lookup(h, ObjType::Device, need)?;
     let (base, size) = object::with(|t| -> Result<(usize, usize), CapError> {
+        let (base, size, is_fb) = {
+            let d = t.device_mut(cap.obj)?;
+            (d.base, d.size, d.is_fb)
+        };
+        // The framebuffer must use `fb_map` (Normal NC), never Device memory:
+        // Device-nGnRnE rejects the unaligned/vector stores a framebuffer
+        // writer emits.
+        if is_fb {
+            return Err(CapError::WrongType);
+        }
         t.retain(cap.obj, Some(cap.epoch))?;
-        let d = t.device_mut(cap.obj)?;
-        Ok((d.base, d.size))
+        Ok((base, size))
     })?;
-    match asp.map_phys(va, base, size, prot, true) {
+    match asp.map_phys(va, base, size, prot, PhysMemAttr::Device) {
         Ok(()) => Ok(ShmMapping { obj: cap.obj, va, len: size }),
+        Err(e) => {
+            unpin(cap.obj);
+            Err(e.into())
+        }
+    }
+}
+
+/// Geometry of the registered framebuffer through an fb capability. Both the
+/// capability type marker and the exact registered range are rechecked.
+pub fn fb_info(cs: &CSpace, h: Handle, need: Rights) -> Result<crate::fb::FramebufferInfo, CapError> {
+    let cap = cs.lookup(h, ObjType::Device, need)?;
+    let info = crate::fb::info().ok_or(CapError::BadArgs)?;
+    object::with(|t| {
+        let d = t.device_mut(cap.obj)?;
+        if !d.is_fb || !info.contains_exact(d.base, d.size) {
+            return Err(CapError::WrongType);
+        }
+        Ok(info)
+    })
+}
+
+/// Map exactly the registered framebuffer as `NormalNc`. No address or length
+/// is taken from EL0, so a sub-range or a shifted window cannot be requested.
+pub fn fb_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: u32) -> Result<ShmMapping, CapError> {
+    let mut need = Rights::MAP;
+    if prot & PROT_READ != 0 {
+        need = need | Rights::READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        need = need | Rights::WRITE;
+    }
+    // A framebuffer is a data surface: execution from it is never allowed.
+    if prot & PROT_EXEC != 0 {
+        return Err(CapError::BadArgs);
+    }
+    let cap = cs.lookup(h, ObjType::Device, need)?;
+    let info = crate::fb::info().ok_or(CapError::BadArgs)?;
+    if !info.is_valid() {
+        return Err(CapError::BadArgs);
+    }
+    let (base, size) = object::with(|t| -> Result<(usize, usize), CapError> {
+        let (base, size, is_fb) = {
+            let d = t.device_mut(cap.obj)?;
+            (d.base, d.size, d.is_fb)
+        };
+        if !is_fb || !info.contains_exact(base, size) {
+            return Err(CapError::WrongType);
+        }
+        t.retain(cap.obj, Some(cap.epoch))?;
+        Ok((base, size))
+    })?;
+    // Final gate: only the registry's exact region, only Normal NC.
+    if !info.contains_exact(base, size) {
+        unpin(cap.obj);
+        return Err(CapError::BadArgs);
+    }
+    match asp.map_phys(va, base, info.map_len(), prot, PhysMemAttr::NormalNc) {
+        Ok(()) => Ok(ShmMapping { obj: cap.obj, va, len: info.map_len() }),
         Err(e) => {
             unpin(cap.obj);
             Err(e.into())
@@ -431,7 +517,7 @@ pub fn shm_map(cs: &CSpace, h: Handle, asp: &mut AddressSpace, va: usize, prot: 
         Ok((s.base, s.pages))
     })?;
     let len = pages * PAGE_SIZE;
-    match asp.map_phys(va, base, len, prot, false) {
+    match asp.map_phys(va, base, len, prot, PhysMemAttr::Normal) {
         Ok(()) => Ok(ShmMapping { obj: cap.obj, va, len }),
         Err(e) => {
             unpin(cap.obj);

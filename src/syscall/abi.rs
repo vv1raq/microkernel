@@ -178,6 +178,41 @@ pub const SYS_RMDIR: u64 = 136;
 /// `readdir_path(path, index, name_va, len) -> name_len | 0`
 pub const SYS_READDIR_PATH: u64 = 137;
 
+// ---- framebuffer (registered `simple-framebuffer`) ----
+/// `fb_create() -> handle` — capability for the exact boot framebuffer region.
+/// Fails with `ENODEV` when the DTB did not describe a valid framebuffer.
+pub const SYS_FB_CREATE: u64 = 138;
+/// `fb_info(handle, info_va) -> 0` — write `struct FbInfo` (40 bytes):
+///
+/// ```c
+/// struct FbInfo {          /* little-endian, no padding */
+///     uint64_t pa;         /*   0: physical base (page-aligned) */
+///     uint64_t size;       /*   8: mapped byte length (page-aligned) */
+///     uint32_t width;      /*  16: visible width in pixels */
+///     uint32_t height;     /*  20: visible height in rows */
+///     uint32_t stride;     /*  24: bytes per row (>= width * bpp / 8) */
+///     uint32_t format;     /*  28: FB_FMT_* */
+///     uint32_t bpp;        /*  32: bits per pixel (16/24/32) */
+///     uint32_t flags;      /*  36: must be 0 */
+/// };
+/// ```
+pub const SYS_FB_INFO: u64 = 139;
+/// `fb_map(handle, hint_va, prot) -> va` — map the whole registered region
+/// with `PhysMemAttr::NormalNc`. `prot` is `PROT_READ`/`PROT_WRITE`;
+/// `PROT_EXEC` is rejected. Unmap with `munmap(va, FbInfo.size)`.
+pub const SYS_FB_MAP: u64 = 140;
+
+// `FbInfo.format` values (mirror `crate::fb::PixelFormat`).
+pub const FB_FMT_UNKNOWN: u32 = 0;
+pub const FB_FMT_A8R8G8B8: u32 = 1;
+pub const FB_FMT_X8R8G8B8: u32 = 2;
+pub const FB_FMT_A8B8G8R8: u32 = 3;
+pub const FB_FMT_X8B8G8R8: u32 = 4;
+pub const FB_FMT_R5G6B5: u32 = 5;
+pub const FB_FMT_X1R5G5B5: u32 = 6;
+pub const FB_FMT_A1R5G5B5: u32 = 7;
+pub const FB_FMT_R8G8B8: u32 = 8;
+
 pub const SIGHUP: u32 = 1;
 pub const SIGINT: u32 = 2;
 pub const SIGILL: u32 = 4;
@@ -219,4 +254,5 @@ pub const ENOTEMPTY: isize = 39;
 pub const ETIMEDOUT: isize = 110;
 pub const ENOENT: isize = 2;
 pub const EIO: isize = 5;
+pub const ENODEV: isize = 19;
 pub const ENAMETOOLONG: isize = 36;

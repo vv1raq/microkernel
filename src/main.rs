@@ -28,6 +28,7 @@ mod cap;
 mod config;
 mod console;
 mod drivers;
+mod fb;
 mod fdt;
 mod fs;
 mod input;
@@ -519,6 +520,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         Ok(fdt) => Some(fdt),
         Err(_) => None,
     };
+    // The framebuffer geometry must be known kernel-wide before the screen is
+    // initialized and before EL0 can ask for the region.
+    fb::init(fdt.as_ref());
     diag_stage(dtb, 1, 0x00ff_ff00); // DTB parsed
     console::uart::init_from_fdt(fdt.as_ref());
     diag_stage(dtb, 2, 0x0000_ffff); // UART initialized
@@ -804,5 +808,18 @@ fn report_fdt(fdt: &Fdt) {
     }
     if let Some(args) = fdt.bootargs() {
         kprintln!("  bootargs: {}", args);
+    }
+    match fb::info() {
+        Some(f) => kprintln!(
+            "  FB   [{:#x}, {:#x}) {}x{} stride {} format {} bpp {}",
+            f.pa,
+            f.pa + f.size,
+            f.width,
+            f.height,
+            f.stride,
+            f.format as u32,
+            f.format.bpp().unwrap_or(0)
+        ),
+        None => kprintln!("  FB: no simple-framebuffer"),
     }
 }
