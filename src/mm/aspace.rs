@@ -194,6 +194,10 @@ impl AddressSpace {
             }
         }
         unsafe { *(l0 as *mut u64) = l1 as u64 | PTE_TABLE };
+        // The private L0/L1 are allocated from Normal WB memory.  Publish
+        // both descriptor writes before TTBR0/ASID is first activated.
+        cache::clean_dcache_to_poc(l1, l1 + PAGE_SIZE);
+        cache::clean_dcache_to_poc(l0, l0 + PAGE_SIZE);
         Ok(Self {
             l0,
             l1,
