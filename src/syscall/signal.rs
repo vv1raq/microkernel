@@ -27,6 +27,10 @@ pub const RESTORER_CODE: &[u8] = &[
 
 const SIGFRAME_MAGIC: u64 = 0x5349_4746_5241_4d45; // "SIGFRAME"
 
+/// SPSR condition flags N, Z, C, V (bits 31:28): the only SPSR bits that may be
+/// taken from a user-supplied signal frame.
+const SPSR_NZCV: u64 = 0xf << 28;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SignalFrame {
@@ -130,7 +134,17 @@ pub fn sigreturn(frame: &mut TrapFrame) {
             core::mem::size_of::<SignalFrame>(),
         )
     };
-    if proc::with_sys(pid, |p| p.read_user_checked(sp, bytes)).is_err() || sf.magic != SIGFRAME_MAGIC {
+    // The frame lives in user memory, so everything in it is attacker-controlled
+    // (the magic is a public constant). Never let it decide the privilege level
+    // or point the CPU at kernel addresses: an `spsr` with M=EL1h and a kernel
+    // `elr` would make the `eret` in vectors.S enter EL1 with arbitrary state.
+    let read_ok = proc::with_sys(pid, |p| p.read_user_checked(sp, bytes)).is_ok();
+    let user = config::USER_VA_BASE as u64..=config::USER_VA_END as u64;
+    let valid = read_ok
+        && sf.magic == SIGFRAME_MAGIC
+        && user.contains(&sf.elr)
+        && user.contains(&sf.sp_el0);
+    if !valid {
         // Corrupted frame: terminate the process instead of returning into garbage.
         let status = 128 + abi::SIGSEGV as i64;
         let _ = proc::set_exit_status(pid, status);
@@ -139,9 +153,10 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     frame.x = sf.x;
     frame.sp_el0 = sf.sp_el0;
     frame.elr = sf.elr;
-    frame.spsr = sf.spsr;
-    frame.esr = sf.esr;
-    frame.far = sf.far;
+    // Only the condition flags come from the frame. EL, DAIF and all other
+    // bits stay as the hardware set them for this EL0 `svc` (EL0t, IRQs on).
+    frame.spsr = (frame.spsr & !SPSR_NZCV) | (sf.spsr & SPSR_NZCV);
+    // esr/far are kernel-owned trap state and are not restored from user data.
     // Successful return: x0 is restored from the saved frame.
 }
 
