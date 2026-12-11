@@ -121,6 +121,14 @@ fn wr(t: *mut u64, i: usize, v: u64) {
     unsafe { write_volatile(t.add(i), v) }
 }
 
+/// Write one page-table descriptor and publish it through the D-cache to the
+/// point of coherence before continuing the page-table walk/TLB sequence.
+fn wr_pte(t: *mut u64, i: usize, v: u64) {
+    wr(t, i, v);
+    let a = unsafe { t.add(i) } as usize;
+    cache::clean_dcache_to_poc(a, a + core::mem::size_of::<u64>());
+}
+
 fn next_table(t: *mut u64, i: usize, create: bool) -> Result<*mut u64, MapError> {
     let e = rd(t, i);
     if e & 3 == 3 {
@@ -133,7 +141,7 @@ fn next_table(t: *mut u64, i: usize, create: bool) -> Result<*mut u64, MapError>
         return Err(MapError::NotMapped);
     }
     let pa = pmm::alloc_page().ok_or(MapError::NoMemory)?;
-    wr(t, i, pa as u64 | PTE_TABLE);
+    wr_pte(t, i, pa as u64 | PTE_TABLE);
     Ok(pa as *mut u64)
 }
 
@@ -157,7 +165,7 @@ pub fn map_page(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), MapErr
     if rd(t3, i) != 0 {
         return Err(MapError::Exists);
     }
-    wr(t3, i, (pa as u64 & ADDR_MASK) | attr | PTE_PAGE);
+    wr_pte(t3, i, (pa as u64 & ADDR_MASK) | attr | PTE_PAGE);
     dsb_ishst();
     Ok(())
 }
@@ -173,7 +181,7 @@ pub fn map_block_2m(l0: usize, va: usize, pa: usize, attr: u64) -> Result<(), Ma
     if rd(t2, i) != 0 {
         return Err(MapError::Exists);
     }
-    wr(t2, i, (pa as u64 & ADDR_MASK) | attr | PTE_BLOCK);
+    wr_pte(t2, i, (pa as u64 & ADDR_MASK) | attr | PTE_BLOCK);
     dsb_ishst();
     Ok(())
 }
@@ -188,7 +196,7 @@ pub fn set_attr(l0: usize, va: usize, attr: u64) -> Option<u64> {
     if e & 3 != 3 {
         return None;
     }
-    wr(t3, i, (e & ADDR_MASK) | attr | PTE_PAGE);
+    wr_pte(t3, i, (e & ADDR_MASK) | attr | PTE_PAGE);
     dsb_ishst();
     Some(e)
 }
@@ -202,7 +210,7 @@ pub fn unmap_page(l0: usize, va: usize) -> Option<u64> {
     if e & 3 != 3 {
         return None;
     }
-    wr(t3, i, 0);
+    wr_pte(t3, i, 0);
     dsb_ishst();
     Some(e)
 }
@@ -302,12 +310,12 @@ pub fn init(ram: &[Range], devices: &[Range]) -> Result<(), MapError> {
     // is required before shutdown.
     let l0 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
     let l1 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
-    wr(l0 as *mut u64, 0, l1 as u64 | PTE_TABLE);
+    wr_pte(l0 as *mut u64, 0, l1 as u64 | PTE_TABLE);
     // L2 tables for the shared slots are created in advance: all address spaces
     // copy these L1 entries, so later edits go only into the shared L2/L3.
     for i in 0..config::KERNEL_L1_SLOTS {
         let l2 = pmm::alloc_page().ok_or(MapError::NoMemory)?;
-        wr(l1 as *mut u64, i, l2 as u64 | PTE_TABLE);
+        wr_pte(l1 as *mut u64, i, l2 as u64 | PTE_TABLE);
     }
     KERNEL_L0.store(l0, Ordering::Release);
     KERNEL_L1.store(l1, Ordering::Release);
@@ -401,7 +409,7 @@ pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
             // Nothing mapped here (for example a `no-map` carveout): install an
             // empty L3 table and let the loop below create the NC pages.
             let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
-            wr(t2, i2, table as u64 | PTE_TABLE);
+            wr_pte(t2, i2, table as u64 | PTE_TABLE);
             dsb_ishst();
             e2 = table as u64 | PTE_TABLE;
         }
@@ -412,13 +420,13 @@ pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
             let block = (e2 & ADDR_MASK) as usize;
             let keep = e2 & !ADDR_MASK & !0x3;
             for k in 0..512 {
-                wr(
+                wr_pte(
                     table,
                     k,
                     ((block + k * PAGE_SIZE) as u64 & ADDR_MASK) | keep | PTE_PAGE,
                 );
             }
-            wr(t2, i2, table as u64 | PTE_TABLE);
+            wr_pte(t2, i2, table as u64 | PTE_TABLE);
             dsb_ishst();
         } else if e2 & 3 != 3 {
             return Err(MapError::NotMapped);
@@ -432,7 +440,7 @@ pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
             // Not mapped yet: identity-map the page so the buffer is usable.
             a as u64 & ADDR_MASK
         };
-        wr(l3, i3, pa_page | ATTR_KERNEL_NC | PTE_PAGE);
+        wr_pte(l3, i3, pa_page | ATTR_KERNEL_NC | PTE_PAGE);
         a += PAGE_SIZE;
     }
     dsb_ishst();
@@ -528,16 +536,16 @@ pub fn guard_kernel_page(pa: usize) -> Result<(), MapError> {
         let table = pmm::alloc_page().ok_or(MapError::NoMemory)? as *mut u64;
         let base = (e2 & ADDR_MASK) as usize;
         for k in 0..512 {
-            wr(table, k, ((base + k * PAGE_SIZE) as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
+            wr_pte(table, k, ((base + k * PAGE_SIZE) as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
         }
-        wr(l2, i2, table as u64 | PTE_TABLE);
+        wr_pte(l2, i2, table as u64 | PTE_TABLE);
         dsb_ishst();
         table
     } else {
         return Err(MapError::NotMapped);
     };
     let i3 = idx(pa, 3);
-    wr(l3, i3, 0);
+    wr_pte(l3, i3, 0);
     dsb_ishst();
     unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
     Ok(())
@@ -553,7 +561,7 @@ pub fn unguard_kernel_page(pa: usize) -> Result<(), MapError> {
     let l1 = next_table(l0 as *mut u64, idx(pa, 0), false)?;
     let l2 = next_table(l1, idx(pa, 1), false)?;
     let l3 = next_table(l2, idx(pa, 2), false)?;
-    wr(l3, idx(pa, 3), (pa as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
+    wr_pte(l3, idx(pa, 3), (pa as u64 & ADDR_MASK) | ATTR_KERNEL_RW | PTE_PAGE);
     dsb_ishst();
     unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
     Ok(())
