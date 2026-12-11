@@ -23,6 +23,16 @@ pub fn run() -> bool {
     // --- PMM ---
     let a = pmm::alloc_page().unwrap_or(0);
     check!(ok, a != 0 && a % PAGE_SIZE == 0, "alloc_page aligned");
+    check!(
+        ok,
+        a != 0 && pmm::in_ram_range(a, PAGE_SIZE),
+        "pmm: full page range is RAM"
+    );
+    check!(
+        ok,
+        !pmm::in_ram_range(usize::MAX - PAGE_SIZE / 2, PAGE_SIZE),
+        "pmm: overflowing RAM range rejected"
+    );
     unsafe { *(a as *mut u64) = 0xdead_beef };
     pmm::free_page(a);
     let b = pmm::alloc_page().unwrap_or(0);

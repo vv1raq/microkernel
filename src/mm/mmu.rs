@@ -391,10 +391,9 @@ pub fn remap_normal_nc(pa: usize, size: usize) -> Result<(), MapError> {
         return Err(MapError::OutOfRange);
     }
     // The cache clean at the end uses these addresses as VAs; the kernel is
-    // identity-mapped for RAM, so this is only valid for physical RAM. A runtime
-    // check (not only `debug_assert!`) keeps an MMIO caller from silently
-    // emitting maintenance ops on device addresses.
-    if !pmm::in_ram(start) {
+    // identity-mapped for RAM, so the complete range must be backed by RAM. A
+    // runtime check keeps MMIO and ranges crossing a RAM hole out of this path.
+    if !pmm::in_ram_range(start, end - start) {
         return Err(MapError::OutOfRange);
     }
     let _g = PT_LOCK.lock();
