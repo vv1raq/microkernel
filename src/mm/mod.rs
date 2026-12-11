@@ -8,16 +8,34 @@ use crate::config;
 use crate::fdt::{Fdt, Region};
 use range::{align_down, align_up, push, Range};
 
-/// Validate the physical memory map before building the tables.
-/// * addresses do not overflow and lie below the kernel identity window;
-/// * RAM ranges do not overlap (they can be merged);
-/// * MMIO/reserved does not fall into the user window.
-fn validate_map(mem: &mut [Range], reserved: &[Range]) -> Result<(), &'static str> {
+const ERR_RSV: &str = "too many reserved regions (DTB reserved-memory/DTB/initrd/kernel image)";
+
+/// Page-safe range from an FDT `(base, size)` pair. `base + size` used to wrap
+/// to a tiny/empty range that `push` dropped silently, so a reserved region
+/// near the top of the address space vanished and the PMM could hand it out.
+/// The end is saturated instead, and clamped so `align_up` cannot overflow.
+fn fdt_range(base: u64, size: u64) -> Range {
+    let top = align_down(usize::MAX, config::PAGE_SIZE);
+    let start = (base as usize).min(top);
+    let end = base.saturating_add(size).min(top as u64) as usize;
+    Range::new(start, end)
+}
+
+/// `push` that reports a full table instead of silently dropping the range.
+fn add(list: &mut [Range], n: &mut usize, r: Range, err: &'static str) -> Result<(), &'static str> {
+    if push(list, n, r) {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Validate the physical RAM map before building the tables: non-zero total
+/// size and everything below the kernel identity window. (Empty ranges never
+/// get here — `push` drops them — and overlaps are merged by `range::merge`.)
+fn validate_map(mem: &[Range]) -> Result<(), &'static str> {
     let mut total: u64 = 0;
-    for r in mem.iter() {
-        if r.end <= r.start {
-            return Err("memory region with invalid size");
-        }
+    for r in mem {
         if r.start >= config::USER_VA_BASE || r.end > config::USER_VA_BASE {
             return Err("RAM outside kernel identity window (raise USER_VA_BASE)");
         }
@@ -25,11 +43,6 @@ fn validate_map(mem: &mut [Range], reserved: &[Range]) -> Result<(), &'static st
     }
     if total == 0 {
         return Err("zero-sized RAM");
-    }
-    for r in reserved {
-        if r.end < r.start {
-            return Err("reserved region with invalid size");
-        }
     }
     Ok(())
 }
@@ -47,23 +60,30 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
             let mut regs = [Region::default(); config::FDT_MAX_REGIONS];
             let n = f.memory(&mut regs);
             for r in &regs[..n] {
-                push(&mut mem, &mut nm, Range::new(r.base as usize, (r.base + r.size) as usize));
+                add(&mut mem, &mut nm, fdt_range(r.base, r.size), "too many RAM regions in the DTB")?;
             }
             let n = f.reserved(&mut regs);
             for r in &regs[..n] {
-                let rg = Range::new(r.base as usize, (r.base + r.size) as usize);
-                push(&mut rsv, &mut nr, rg);
+                let rg = fdt_range(r.base, r.size);
+                add(&mut rsv, &mut nr, rg, ERR_RSV)?;
                 if r.no_map {
-                    push(&mut nomap, &mut nn, rg);
+                    add(&mut nomap, &mut nn, rg, "too many no-map regions in the DTB")?;
                 }
             }
-            push(&mut rsv, &mut nr, Range::new(dtb, dtb + f.total_size()));
+            // Coalesce first so the extra entries below still have room.
+            nr = range::merge(&mut rsv[..nr], nr);
+            add(&mut rsv, &mut nr, fdt_range(dtb as u64, f.total_size() as u64), ERR_RSV)?;
             if let Some((s, e)) = f.initrd() {
-                push(&mut rsv, &mut nr, Range::new(s as usize, e as usize));
+                add(&mut rsv, &mut nr, fdt_range(s, e.saturating_sub(s)), ERR_RSV)?;
             }
         }
         None => {
-            push(&mut mem, &mut nm, Range::new(config::DEFAULT_RAM_BASE, config::DEFAULT_RAM_BASE + config::DEFAULT_RAM_SIZE));
+            add(
+                &mut mem,
+                &mut nm,
+                Range::new(config::DEFAULT_RAM_BASE, config::DEFAULT_RAM_BASE + config::DEFAULT_RAM_SIZE),
+                "too many RAM regions",
+            )?;
         }
     }
     crate::diag_stage(dtb, 10, 0x00ff_ff00); // FDT memory/reserved parsed
@@ -73,7 +93,7 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     // 6–8 GiB of RAM on SM6375: the DTB may describe several regions,
     // overlap with reserved-memory, and extend beyond 4 GiB. Check this before
     // the PMM/MMU, otherwise the error shows up as a panic on the page tables.
-    validate_map(&mut mem[..nm], &rsv[..nr])?;
+    validate_map(&mem[..nm])?;
     nm = range::merge(&mut mem[..nm], nm);
     crate::diag_stage(dtb, 11, 0x0000_ffff); // ranges validated
     // The kernel image must live inside a described RAM range; otherwise the
@@ -83,7 +103,10 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
         return Err("kernel image outside described RAM");
     }
 
-    push(&mut rsv, &mut nr, img);
+    // The kernel image is pushed last, so a full table used to drop exactly the
+    // reservation that matters most.
+    nr = range::merge(&mut rsv[..nr], nr);
+    add(&mut rsv, &mut nr, img, ERR_RSV)?;
     if !pmm::init(&mem[..nm], &rsv[..nr]) {
         return Err("PMM range table overflow (too many memory/reserved regions)");
     }
@@ -93,7 +116,11 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     let mut ram = mem;
     let mut nram = nm;
     for r in &nomap[..nn] {
-        range::exclude(&mut ram, &mut nram, align_down(r.start, config::PAGE_SIZE), align_up(r.end, config::PAGE_SIZE));
+        // A lost remainder is safe for the PMM, but here it would leave RAM
+        // unmapped, so treat an overflow as an error.
+        if range::exclude(&mut ram, &mut nram, align_down(r.start, config::PAGE_SIZE), align_up(r.end, config::PAGE_SIZE)) {
+            return Err("RAM range table overflow after no-map exclusion");
+        }
     }
     // The bootloader places the kernel at LOAD_BASE even when the boot DTB
     // still marks that carveout as no-map (veux `hyp@80000000` covers the
@@ -106,7 +133,7 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
         .iter()
         .any(|r| img.start >= r.start && img.end <= r.end);
     if !covered {
-        let _ = push(&mut ram, &mut nram, img);
+        add(&mut ram, &mut nram, img, "no room to map the kernel image")?;
         range::sort(&mut ram[..nram]);
     }
 
