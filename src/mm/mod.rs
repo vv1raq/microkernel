@@ -127,14 +127,17 @@ pub fn init(fdt: Option<&Fdt>, dtb: usize) -> Result<(), &'static str> {
     // whole image). The MMU must map its own text/data, otherwise enabling it
     // faults on the next instruction fetch. On QEMU the image is already part
     // of the normal RAM range, so only add it when a no-map exclusion removed
-    // it.
+    // it. A no-map region may also cover only part of the image: the image is
+    // then added whole and overlaps what is left of its RAM range, so the list
+    // must be merged (sorting alone left overlapping ranges, and `mmu::init`
+    // then failed with `Exists` when mapping the same page twice).
     let img = mmu::kernel_image();
     let covered = ram[..nram]
         .iter()
         .any(|r| img.start >= r.start && img.end <= r.end);
     if !covered {
         add(&mut ram, &mut nram, img, "no room to map the kernel image")?;
-        range::sort(&mut ram[..nram]);
+        nram = range::merge(&mut ram[..nram], nram);
     }
 
     // MMIO needed immediately: the console UART window (PL011 or GENI) from the DTB.
