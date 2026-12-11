@@ -68,38 +68,55 @@ impl Pmm {
 
     /// Allocate n consecutive pages from the bump area with align-page alignment.
     /// Skipped pages (alignment, tails) go into the free list.
+    ///
+    /// A request that cannot be satisfied leaves the allocator untouched.
+    /// Previously the failing search pushed the tail of every range it tried
+    /// into the free list, which only hands out single pages — one oversized
+    /// `alloc_contiguous` (e.g. from `create_shm`) permanently destroyed
+    /// contiguity for everything after it.
     fn bump(&mut self, n: usize, align: usize) -> Option<usize> {
         let align_bytes = align.max(1).checked_mul(PAGE_SIZE)?;
         let span = n.checked_mul(PAGE_SIZE)?;
-        while self.cur < self.n {
-            let r = self.ranges[self.cur];
-            let from = self.cursor.max(r.start);
+
+        // Pass 1: find a range that fits, without modifying any state.
+        let mut j = self.cur;
+        let (start, end) = loop {
+            if j >= self.n {
+                return None;
+            }
+            let r = self.ranges[j];
+            let from = if j == self.cur { self.cursor.max(r.start) } else { r.start };
             // `from + align_bytes - 1` must not wrap; a range this close to
-            // the top of the address space simply cannot satisfy the request.
+            // the top of the address space (and so every later one) cannot
+            // satisfy the request.
             let start = from.checked_add(align_bytes - 1)? & !(align_bytes - 1);
             if let Some(end) = start.checked_add(span) {
                 if end <= r.end {
-                    let mut a = from;
-                    while a < start {
-                        self.push_free(a);
-                        a += PAGE_SIZE;
-                    }
-                    self.cursor = end;
-                    return Some(start);
+                    break (start, end);
                 }
             }
-            // range did not fit: give the remainder to the free list and move on
-            let mut a = from;
+            j += 1;
+        };
+
+        // Pass 2: commit. Ranges that were skipped over give their remainder
+        // to the free list (usable for single pages).
+        while self.cur < j {
+            let r = self.ranges[self.cur];
+            let mut a = self.cursor.max(r.start);
             while a < r.end {
                 self.push_free(a);
                 a += PAGE_SIZE;
             }
             self.cur += 1;
-            if self.cur < self.n {
-                self.cursor = self.ranges[self.cur].start;
-            }
+            self.cursor = self.ranges[self.cur].start;
         }
-        None
+        let mut a = self.cursor.max(self.ranges[self.cur].start);
+        while a < start {
+            self.push_free(a);
+            a += PAGE_SIZE;
+        }
+        self.cursor = end;
+        Some(start)
     }
 
     #[inline]

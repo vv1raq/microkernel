@@ -44,6 +44,22 @@ pub fn run() -> bool {
     let (_, free1) = pmm::stats();
     check!(ok, free0 == free1, "pmm: no leak after alloc/free");
 
+    // An unsatisfiable request must not consume or fragment the bump area
+    // (it used to dump every range into the single-page free list).
+    let (total, _) = pmm::stats();
+    check!(
+        ok,
+        pmm::alloc_contiguous(total + 1, 1).is_none(),
+        "pmm: oversized contiguous request fails"
+    );
+    let c2 = pmm::alloc_contiguous(16, 16).unwrap_or(0);
+    check!(
+        ok,
+        c2 != 0,
+        "pmm: contiguous alloc still works after a failed oversized request"
+    );
+    pmm::free_contiguous(c2, 16);
+
     // --- refcount + double-free ---
     let d = pmm::alloc_page().unwrap_or(0);
     check!(ok, pmm::refcount(d) == Some(1), "pmm: refcount=1 after alloc");
